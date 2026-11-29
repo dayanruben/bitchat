@@ -220,25 +220,77 @@ final class GossipSyncManager {
         queue.asyncAfter(deadline: .now() + delaySeconds) { [weak self] in
             guard let self = self else { return }
 
-            var types: SyncTypeFlags = .publicMessages
+            var coreTypes: SyncTypeFlags = .publicMessages
             if self.config.groupMessageCapacity > 0 {
-                types.formUnion(.groupMessage)
-            }
-            if self.config.fragmentCapacity > 0 && self.config.fragmentSyncIntervalSeconds > 0 {
-                types.formUnion(.fragment)
-            }
-            if self.config.fileTransferCapacity > 0 && self.config.fileTransferSyncIntervalSeconds > 0 {
-                types.formUnion(.fileTransfer)
+                coreTypes.formUnion(.groupMessage)
             }
             if self.config.prekeyBundleCapacity > 0 && self.config.prekeyBundleSyncIntervalSeconds > 0 {
-                types.formUnion(.prekeyBundle)
+                coreTypes.formUnion(.prekeyBundle)
             }
             if self.config.boardCapacity > 0 && self.config.boardSyncIntervalSeconds > 0 && self.boardPacketsProvider != nil {
-                types.formUnion(.board)
+                coreTypes.formUnion(.board)
             }
-            let payload = self.buildGcsPayload(for: types)
-            self.sendRequestSync(to: peerID, payload: payload)
+
+            var mediaTypes: SyncTypeFlags = []
+            if self.config.fragmentCapacity > 0 && self.config.fragmentSyncIntervalSeconds > 0 {
+                mediaTypes.formUnion(.fragment)
+            }
+            if self.config.fileTransferCapacity > 0 && self.config.fileTransferSyncIntervalSeconds > 0 {
+                mediaTypes.formUnion(.fileTransfer)
+            }
+
+            if self.shouldSplitInitialSync(coreTypes: coreTypes, mediaTypes: mediaTypes) {
+                // Separate text/presence/boards/prekeys from high-volume media
+                // fragments when combining them would overflow the GCS filter
+                // budget and pull the `sinceTimestamp` cursor past older chat.
+                let corePayload = self.buildGcsPayload(for: coreTypes)
+                self.sendRequestSync(to: peerID, payload: corePayload)
+                let mediaPayload = self.buildGcsPayload(for: mediaTypes)
+                self.sendRequestSync(to: peerID, payload: mediaPayload)
+            } else {
+                let allTypes = coreTypes.union(mediaTypes)
+                let payload = self.buildGcsPayload(for: allTypes)
+                self.sendRequestSync(to: peerID, payload: payload)
+            }
         }
+    }
+
+    private func shouldSplitInitialSync(coreTypes: SyncTypeFlags, mediaTypes: SyncTypeFlags) -> Bool {
+        guard !mediaTypes.isEmpty else { return false }
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        func isFresh(_ pkt: BitchatPacket) -> Bool {
+            isPacketFresh(pkt, nowMs: nowMs)
+        }
+        var mediaCount = 0
+        if mediaTypes.contains(.fragment) {
+            mediaCount += fragments.allEntries(isFresh: isFresh).count
+        }
+        if mediaTypes.contains(.fileTransfer) {
+            mediaCount += fileTransfers.allEntries(isFresh: isFresh).count
+        }
+        guard mediaCount > 0 else { return false }
+
+        var coreCount = 0
+        if coreTypes.contains(.announce) {
+            coreCount += latestAnnouncementByPeer.values.filter { isFresh($0.packet) }.count
+        }
+        if coreTypes.contains(.message) {
+            coreCount += messages.allEntries(isFresh: isFresh).count
+        }
+        if coreTypes.contains(.groupMessage) {
+            coreCount += groupMessages.allEntries(isFresh: isFresh).count
+        }
+        if coreTypes.contains(.prekeyBundle) {
+            coreCount += latestPrekeyBundleByPeer.values.filter { isFresh($0.packet) }.count
+        }
+        if coreTypes.contains(.boardPost) {
+            coreCount += (boardPacketsProvider?() ?? []).count
+        }
+
+        let p = GCSFilter.deriveP(targetFpr: config.gcsTargetFpr)
+        let nMax = GCSFilter.estimateMaxElements(sizeBytes: config.gcsMaxBytes, p: p)
+        let cap = max(1, config.seenCapacity)
+        return (coreCount + mediaCount) > min(nMax, cap)
     }
 
     func onPublicPacketSeen(_ packet: BitchatPacket) {
@@ -322,10 +374,11 @@ final class GossipSyncManager {
             let (idHex, entry) = Self.makeEntry(packet)
             fileTransfers.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.fileTransferCapacity), byteBudget: config.fileTransferByteBudget)
         case .groupMessage:
-            // Opaque ciphertext to non-members; carried and served like any
-            // other broadcast so members get backfill from any relay.
+            // Opaque ciphertext to non-members; carried, persisted, and served
+            // like public chat so offline members get BLE backfill on reconnect.
             let (idHex, entry) = Self.makeEntry(packet)
             groupMessages.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.groupMessageCapacity), byteBudget: config.groupMessageByteBudget)
+            archiveDirty = true
         case .prekeyBundle:
             // Callers only feed verified bundles here (own bundles at send
             // time, peers' after signature verification), so gossip never
@@ -368,6 +421,8 @@ final class GossipSyncManager {
     }
 
     private func sendRequestSync(payload: Data) {
+        requestSyncManager.registerBroadcastRequest()
+
         let pkt = BitchatPacket(
             type: MessageType.requestSync.rawValue,
             senderID: mySenderIDData,
@@ -651,7 +706,11 @@ final class GossipSyncManager {
             fileTransfers.removeExpired(isFresh: isFresh)
         }
         if !groupMessages.packets.isEmpty {
+            let groupCountBefore = groupMessages.packets.count
             groupMessages.removeExpired(isFresh: isFresh)
+            if groupMessages.packets.count != groupCountBefore {
+                archiveDirty = true
+            }
         }
         if !latestPrekeyBundleByPeer.isEmpty {
             latestPrekeyBundleByPeer = latestPrekeyBundleByPeer.filter { _, entry in
@@ -674,30 +733,52 @@ final class GossipSyncManager {
     private func restoreArchivedMessages() {
         guard let archive else { return }
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
-        let capacity = max(1, config.seenCapacity)
-        var kept: [(idHex: String, hash64: UInt64, packet: BitchatPacket)] = []
-        var keptBytes = 0
+        let publicCapacity = max(1, config.seenCapacity)
+        let groupCapacity = max(1, config.groupMessageCapacity)
+        var keptPublic: [(idHex: String, hash64: UInt64, packet: BitchatPacket)] = []
+        var keptPublicBytes = 0
+        var keptGroup: [(idHex: String, hash64: UInt64, packet: BitchatPacket)] = []
+        var keptGroupBytes = 0
         var droppedAny = false
         for data in archive.load().reversed() {
-            guard kept.count < capacity else { break }
             guard let packet = BitchatPacket.from(data),
-                  packet.type == MessageType.message.rawValue,
                   isPacketFresh(packet, nowMs: nowMs) else {
                 droppedAny = true
                 continue
             }
-            guard keptBytes + packet.payload.count <= config.messageByteBudget else { break }
-            keptBytes += packet.payload.count
-            let (idHex, entry) = Self.makeEntry(packet)
-            kept.append((idHex, entry.hash64, packet))
+            if packet.type == MessageType.message.rawValue {
+                guard keptPublic.count < publicCapacity,
+                      keptPublicBytes + packet.payload.count <= config.messageByteBudget else {
+                    droppedAny = true
+                    continue
+                }
+                keptPublicBytes += packet.payload.count
+                let (idHex, entry) = Self.makeEntry(packet)
+                keptPublic.append((idHex, entry.hash64, packet))
+            } else if packet.type == MessageType.groupMessage.rawValue {
+                guard config.groupMessageCapacity > 0,
+                      keptGroup.count < groupCapacity,
+                      keptGroupBytes + packet.payload.count <= config.groupMessageByteBudget else {
+                    droppedAny = true
+                    continue
+                }
+                keptGroupBytes += packet.payload.count
+                let (idHex, entry) = Self.makeEntry(packet)
+                keptGroup.append((idHex, entry.hash64, packet))
+            } else {
+                droppedAny = true
+            }
         }
-        for entry in kept.reversed() {
-            messages.insert(idHex: entry.idHex, hash64: entry.hash64, packet: entry.packet, capacity: capacity, byteBudget: config.messageByteBudget)
+        for entry in keptPublic.reversed() {
+            messages.insert(idHex: entry.idHex, hash64: entry.hash64, packet: entry.packet, capacity: publicCapacity, byteBudget: config.messageByteBudget)
         }
-        if !kept.isEmpty {
-            SecureLogger.debug("Restored \(kept.count) archived public message(s) for gossip sync", category: .sync)
+        for entry in keptGroup.reversed() {
+            groupMessages.insert(idHex: entry.idHex, hash64: entry.hash64, packet: entry.packet, capacity: groupCapacity, byteBudget: config.groupMessageByteBudget)
         }
-        if !kept.isEmpty || droppedAny {
+        if !keptPublic.isEmpty || !keptGroup.isEmpty {
+            SecureLogger.debug("Restored \(keptPublic.count) public and \(keptGroup.count) group message(s) for gossip sync", category: .sync)
+        }
+        if !keptPublic.isEmpty || !keptGroup.isEmpty || droppedAny {
             archiveDirty = true
         }
     }
@@ -706,7 +787,9 @@ final class GossipSyncManager {
         guard archiveDirty, let archive else { return }
         archiveDirty = false
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
-        let packets = messages.allPackets { isPacketFresh($0, nowMs: nowMs) }
+        let publicPackets = messages.allPackets { isPacketFresh($0, nowMs: nowMs) }
+        let groupPackets = groupMessages.allPackets { isPacketFresh($0, nowMs: nowMs) }
+        let packets = (publicPackets + groupPackets)
             .compactMap { $0.toBinaryData(padding: false) }
         archive.save(packets)
     }
@@ -826,11 +909,15 @@ final class GossipSyncManager {
         queue.async { [weak self] in
             guard let self else { return }
             self.messages.remove { _ in true }
-            self.archiveDirty = true
-            // Persist now rather than waiting for maintenance: a relaunch in
-            // the gap would restore the purged messages from disk.
-            self.archiveDirty = false
-            self.archive?.wipe()
+            if self.groupMessages.packets.isEmpty {
+                // Persist now rather than waiting for maintenance: a relaunch in
+                // the gap would restore the purged messages from disk.
+                self.archiveDirty = false
+                self.archive?.wipe()
+            } else {
+                self.archiveDirty = true
+                self.persistArchiveIfDirty()
+            }
         }
     }
 
@@ -850,7 +937,11 @@ final class GossipSyncManager {
         }
         fragments.remove { PeerID(hexData: $0.senderID) == peerID }
         fileTransfers.remove { PeerID(hexData: $0.senderID) == peerID }
+        let groupCountBefore = groupMessages.packets.count
         groupMessages.remove { PeerID(hexData: $0.senderID) == peerID }
+        if groupMessages.packets.count != groupCountBefore {
+            archiveDirty = true
+        }
     }
 }
 
