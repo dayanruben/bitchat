@@ -18,7 +18,6 @@ struct ContentRootModalPresentationState {
     var isPeopleSheetPresented = false
     var isAppInfoPresented = false
     var isFingerprintPresented = false
-    var isLocationChannelsSheetPresented = false
     var isNoticesSheetPresented = false
     var isImagePreviewPresented = false
     var isVoiceAlertPresented = false
@@ -31,7 +30,6 @@ struct ContentRootModalPresentationState {
         isPeopleSheetPresented
             || isAppInfoPresented
             || isFingerprintPresented
-            || isLocationChannelsSheetPresented
             || isNoticesSheetPresented
             || isImagePreviewPresented
             || isVoiceAlertPresented
@@ -58,8 +56,6 @@ extension ContentRootModalPresentationState {
             isAppInfoPresented: appChromeModel.isAppInfoPresented,
             isFingerprintPresented:
                 appChromeModel.showingFingerprintFor != nil,
-            isLocationChannelsSheetPresented:
-                appChromeModel.isLocationChannelsSheetPresented,
             isNoticesSheetPresented:
                 appChromeModel.isNoticesSheetPresented,
             isImagePreviewPresented: isImagePreviewPresented,
@@ -151,19 +147,45 @@ extension View {
     }
 }
 
-/// On macOS 14+, disables the default system focus ring on TextFields.
-/// On earlier macOS versions and on iOS this is a no-op.
+/// On macOS, disables the default system focus ring on TextFields.
+/// On iOS this is a no-op.
 struct FocusEffectDisabledModifier: ViewModifier {
     func body(content: Content) -> some View {
         #if os(macOS)
-        if #available(macOS 14.0, *) {
-            content.focusEffectDisabled()
-        } else {
-            content
-        }
+        content.focusEffectDisabled()
         #else
         content
         #endif
+    }
+}
+
+/// Extracted from `ContentView.body` to keep SwiftUI modifier chains shallow
+/// for fast type-checking across Xcode toolchains.
+private struct NotificationRoutingObserversModifier: ViewModifier {
+    let appChromeModel: AppChromeModel
+    @Binding var selectedTab: AppRootTab
+    @Binding var showWalkieTalkieSheet: Bool
+    let activePlaceChannel: GeohashChannel?
+    let activePlaceMode: PlaceRoomMode
+    let onSyncViewingState: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: appChromeModel.requestedRootTab) { _, _ in
+                guard let target = appChromeModel.consumeRequestedRootTab() else { return }
+                selectedTab = target
+            }
+            .onChange(of: appChromeModel.dismissWalkieTalkieToken) { _, _ in
+                if showWalkieTalkieSheet {
+                    showWalkieTalkieSheet = false
+                }
+            }
+            .onChange(of: activePlaceMode) { _, _ in
+                onSyncViewingState()
+            }
+            .onChange(of: activePlaceChannel) { _, _ in
+                onSyncViewingState()
+            }
     }
 }
 
@@ -189,18 +211,17 @@ enum AppRootTab: String, Hashable {
 }
 
 struct ContentView: View {
-    @EnvironmentObject private var appChromeModel: AppChromeModel
-    @EnvironmentObject private var publicChatModel: PublicChatModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var privateInboxModel: PrivateInboxModel
-    @EnvironmentObject private var locationChannelsModel: LocationChannelsModel
-    @EnvironmentObject private var peerListModel: PeerListModel
-    @EnvironmentObject private var sharedContentImportModel: SharedContentImportModel
+    @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(PublicChatModel.self) private var publicChatModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(PrivateInboxModel.self) private var privateInboxModel
+    @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(PeerListModel.self) private var peerListModel
+    @Environment(SharedContentImportModel.self) private var sharedContentImportModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
 
-    @StateObject private var voiceRecordingVM = VoiceRecordingViewModel()
-    @StateObject private var draftHost = ComposerDraftHost()
-    private var draftModel: ComposerDraftModel { draftHost.model }
+    @State private var voiceRecordingVM = VoiceRecordingViewModel()
+    @State private var draftModel = ComposerDraftModel()
     @FocusState private var isTextFieldFocused: Bool
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.appTheme) private var appTheme
@@ -227,8 +248,10 @@ struct ContentView: View {
     @State private var bottomChromeHeight: CGFloat = 54
     @State private var isPublicSearchPresented = false
     @State private var publicSearchQuery = ""
+    @State private var publicSearchMatches: [String] = []
     @State private var publicSearchMatchIndex: Int? = nil
     @State private var publicSearchJumpNonce = 0
+    @State private var publicSearchTask: Task<Void, Never>?
 
     private let shouldPersistSelection: Bool
 
@@ -333,11 +356,11 @@ struct ContentView: View {
     }
 
     var body: some View {
+        @Bindable var chrome = appChromeModel
         tabRootView
             .environment(\.composerDraftModel, draftModel)
-            .onAppear { [appEnvironmentModels, voiceRecordingVM, draftHost] in
+            .onAppear { [appEnvironmentModels, voiceRecordingVM, draftModel] in
                 let uiModel = appEnvironmentModels.require("ContentView.onAppear")?.conversationUIModel
-                let draftModel = draftHost.model
                 uiModel?.setCurrentColorScheme(colorScheme)
                 uiModel?.setCurrentTheme(appTheme)
                 voiceRecordingVM.sessionProvider = { [weak uiModel] in
@@ -367,7 +390,7 @@ struct ContentView: View {
                     // persisted drafts — otherwise the next inactive/background
                     // transition would write the pre-wipe draft back.
                     draftModel?.resetForPanic()
-                }, id: draftHost.id)
+                }, id: draftModel.id)
                 #if os(macOS)
                 DispatchQueue.main.async {
                     isTextFieldFocused = true
@@ -385,10 +408,10 @@ struct ContentView: View {
                 }
                 syncNearbyViewingState()
             }
-            .onChange(of: colorScheme) { newValue in
+            .onChange(of: colorScheme) { _, newValue in
                 appEnvironmentModels.require("ContentView.colorScheme")?.conversationUIModel.setCurrentColorScheme(newValue)
             }
-            .onChange(of: appTheme) { newValue in
+            .onChange(of: appTheme) { _, newValue in
                 appEnvironmentModels.require("ContentView.appTheme")?.conversationUIModel.setCurrentTheme(newValue)
             }
         .background(ThemedRootBackground())
@@ -396,7 +419,7 @@ struct ContentView: View {
         #if os(macOS)
         .frame(minWidth: 600, minHeight: 400)
         #endif
-        .onChange(of: selectedPrivatePeerID) { newValue in
+        .onChange(of: selectedPrivatePeerID) { _, newValue in
             syncNearbyViewingState()
             sharedContentImportModel.updateDestination(sharedContentDestination)
             let models = appEnvironmentModels.require("ContentView.selectedPrivatePeerID")
@@ -407,9 +430,11 @@ struct ContentView: View {
                 channel: locationChannelsModel.selectedChannel
             ))
         }
-        .onChange(of: locationChannelsModel.selectedChannel) { newChannel in
+        .onChange(of: locationChannelsModel.selectedChannel) { _, newChannel in
             isPublicSearchPresented = false
+            publicSearchTask?.cancel()
             publicSearchQuery = ""
+            publicSearchMatches = []
             publicSearchMatchIndex = nil
             sharedContentImportModel.updateDestination(sharedContentDestination)
             switch newChannel {
@@ -441,10 +466,12 @@ struct ContentView: View {
                 ))
             }
         }
-        .onChange(of: selectedTab) { newTab in
+        .onChange(of: selectedTab) { _, newTab in
             syncNearbyViewingState()
             isPublicSearchPresented = false
+            publicSearchTask?.cancel()
             publicSearchQuery = ""
+            publicSearchMatches = []
             publicSearchMatchIndex = nil
             if shouldPersistSelection {
                 AppRootTab.persist(newTab)
@@ -462,14 +489,22 @@ struct ContentView: View {
                 break
             }
         }
-        .onChange(of: appChromeModel.isAppInfoPresented) { presented in
+        .onChange(of: appChromeModel.isAppInfoPresented) { _, presented in
             guard presented else { return }
             selectedTab = .settings
             Task { @MainActor in
                 appChromeModel.isAppInfoPresented = false
             }
         }
-        .onChange(of: scenePhase) { phase in
+        .modifier(NotificationRoutingObserversModifier(
+            appChromeModel: appChromeModel,
+            selectedTab: $selectedTab,
+            showWalkieTalkieSheet: $showWalkieTalkieSheet,
+            activePlaceChannel: activePlaceChannel,
+            activePlaceMode: activePlaceMode,
+            onSyncViewingState: syncNearbyViewingState
+        ))
+        .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
                 // Always save, including empty — clearing the composer must
                 // remove the in-memory draft so it does not resurrect on the
@@ -522,10 +557,11 @@ struct ContentView: View {
             AddFriendSheet { _ in
                 selectedTab = .chats
             }
-            .environmentObject(appChromeModel)
+            .environment(appChromeModel)
         }
         .sheet(isPresented: $showOnboardingSheet, onDismiss: {
             OnboardingState.markCompleted()
+            NotificationService.shared.requestAuthorization()
         }) {
             OnboardingSheetView { openAddFriend in
                 if openAddFriend {
@@ -534,14 +570,14 @@ struct ContentView: View {
                     }
                 }
             }
-            .environmentObject(appChromeModel)
+            .environment(appChromeModel)
         }
         .sheet(isPresented: $showCreateGroupSheet) {
             CreateGroupSheet(
                 onRequestAddFriend: { showAddFriendSheet = true },
                 onGroupCreated: { selectedTab = .chats }
             )
-            .environmentObject(peerListModel)
+            .environment(peerListModel)
         }
         .sheet(isPresented: $showWalkieTalkieSheet) {
             if let models = appEnvironmentModels.require("ContentView.walkieTalkieSheet") {
@@ -560,7 +596,7 @@ struct ContentView: View {
             if let peerID = appChromeModel.showingFingerprintFor,
                let verificationModel = appEnvironmentModels.require("ContentView.fingerprintSheet")?.verificationModel {
                 FingerprintView(peerID: peerID)
-                    .environmentObject(verificationModel)
+                    .environment(verificationModel)
             }
         }
         .mediaPickerPresentation(
@@ -623,12 +659,13 @@ struct ContentView: View {
                 localized: "share_import.review.message",
                 comment: "Explains that shared content will replace the named destination's composer and will not be sent automatically"
             )
-            Text(String(format: format, offer.destination.displayName) + "\n\n" + offer.payload.preview)
+            let header = String(format: format, offer.destination.displayName)
+            Text(verbatim: "\(header)\n\n\(offer.payload.preview)")
         }
         .onDisappear {
             draftModel.cancelAutocompleteDebounce()
             appEnvironmentModels?.composerAutocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
-            appChromeModel.setPanicPreparation(nil, id: draftHost.id)
+            appChromeModel.setPanicPreparation(nil, id: draftModel.id)
         }
         // Hosted at the root so Stealth Mode triple-tap panic wipe works from
         // every root tab (Chats, Nearby, Places, Settings).
@@ -636,7 +673,7 @@ struct ContentView: View {
             Text(
                 String(localized: "app_info.settings.danger.panic_confirm_title", defaultValue: "wipe all data?", comment: "Title of the confirmation dialog before a panic wipe")
             ),
-            isPresented: $appChromeModel.showPanicConfirmation,
+            isPresented: $chrome.showPanicConfirmation,
             titleVisibility: .visible
         ) {
             Button(role: .destructive) {
@@ -698,6 +735,9 @@ struct ContentView: View {
 
     private func syncNearbyViewingState() {
         publicChatModel.setViewingNearbyMesh(selectedTab == .nearby && selectedPrivatePeerID == nil)
+        appChromeModel.visibleGeohashChat = (
+            selectedTab == .places && selectedPrivatePeerID == nil && activePlaceMode == .chat
+        ) ? activePlaceChannel?.geohash.lowercased() : nil
     }
 
     private var tabRootView: some View {
@@ -741,7 +781,7 @@ struct ContentView: View {
                         placeChannel: channel
                     )
                 }
-                .onChange(of: activePlaceChannel) { _ in
+                .onChange(of: activePlaceChannel) {
                     activePlaceMode = .chat
                 }
 
@@ -781,67 +821,41 @@ struct ContentView: View {
         let modeBinding: Binding<PlaceRoomMode>? = placeChannel != nil ? $activePlaceMode : nil
 
         if usesGlassLayout {
-            if #available(iOS 17.0, macOS 14.0, *) {
-                Group {
-                    if let placeChannel, isShowingPlaceFeed {
-                        PlaceFeedView(
-                            channel: placeChannel,
-                            senderNickname: appChromeModel.nickname,
-                            board: appChromeModel.boardManager,
-                            isTeleported: locationChannelsModel.teleported,
-                            searchQuery: isPublicSearchPresented ? publicSearchQuery : "",
-                            topContentInset: glassTopContentInset,
-                            usesOverlayChrome: true
-                        )
-                    } else {
-                        publicMessageList
-                    }
+            Group {
+                if let placeChannel, isShowingPlaceFeed {
+                    PlaceFeedView(
+                        channel: placeChannel,
+                        senderNickname: appChromeModel.nickname,
+                        board: appChromeModel.boardManager,
+                        isTeleported: locationChannelsModel.teleported,
+                        searchQuery: isPublicSearchPresented ? publicSearchQuery : "",
+                        topContentInset: glassTopContentInset,
+                        usesOverlayChrome: true
+                    )
+                } else {
+                    publicMessageList
                 }
-                .overlay(alignment: .top) {
-                    headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding)
+            }
+            .overlay(alignment: .top) {
+                headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.height
+                    } action: { height in
+                        if abs(topChromeHeight - height) > 0.5 {
+                            topChromeHeight = height
+                        }
+                    }
+            }
+            .overlay(alignment: .bottom) {
+                if selectedPrivatePeerID == nil && !isShowingPlaceFeed {
+                    composerView
                         .onGeometryChange(for: CGFloat.self) { proxy in
                             proxy.size.height
                         } action: { height in
-                            if abs(topChromeHeight - height) > 0.5 {
-                                topChromeHeight = height
+                            if abs(bottomChromeHeight - height) > 0.5 {
+                                bottomChromeHeight = height
                             }
                         }
-                }
-                .overlay(alignment: .bottom) {
-                    if selectedPrivatePeerID == nil && !isShowingPlaceFeed {
-                        composerView
-                            .onGeometryChange(for: CGFloat.self) { proxy in
-                                proxy.size.height
-                            } action: { height in
-                                if abs(bottomChromeHeight - height) > 0.5 {
-                                    bottomChromeHeight = height
-                                }
-                            }
-                    }
-                }
-            } else {
-                Group {
-                    if let placeChannel, isShowingPlaceFeed {
-                        PlaceFeedView(
-                            channel: placeChannel,
-                            senderNickname: appChromeModel.nickname,
-                            board: appChromeModel.boardManager,
-                            isTeleported: locationChannelsModel.teleported,
-                            searchQuery: isPublicSearchPresented ? publicSearchQuery : "",
-                            topContentInset: 0,
-                            usesOverlayChrome: false
-                        )
-                    } else {
-                        publicMessageList
-                    }
-                }
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding)
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if selectedPrivatePeerID == nil && !isShowingPlaceFeed {
-                        composerView
-                    }
                 }
             }
         } else {
@@ -872,18 +886,40 @@ struct ContentView: View {
         }
     }
 
-    private var publicSearchMatches: [String] {
+    private var activePublicSearchMessageID: String? {
         guard isPublicSearchPresented,
-              let publicMessages = appEnvironmentModels.require("ContentView.publicSearchMatches")?.publicChatModel.messages else {
-            return []
-        }
-        return MessageInteractionCodec.matchingMessageIDs(in: publicMessages, query: publicSearchQuery)
+              let idx = publicSearchMatchIndex,
+              publicSearchMatches.indices.contains(idx) else { return nil }
+        return publicSearchMatches[idx]
     }
 
-    private var activePublicSearchMessageID: String? {
-        let matches = publicSearchMatches
-        guard let idx = publicSearchMatchIndex, matches.indices.contains(idx) else { return nil }
-        return matches[idx]
+    private func schedulePublicSearch(for query: String, jumpToLatest: Bool = true) {
+        publicSearchTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isPublicSearchPresented, !trimmed.isEmpty else {
+            publicSearchMatches = []
+            publicSearchMatchIndex = nil
+            return
+        }
+        let previousActiveID = activePublicSearchMessageID
+        publicSearchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled, isPublicSearchPresented else { return }
+            let latest = appEnvironmentModels.require("ContentView.publicSearchQuery").map {
+                MessageInteractionCodec.matchingMessageIDs(in: $0.publicChatModel.messages, query: query)
+            } ?? []
+            publicSearchMatches = latest
+            if latest.isEmpty {
+                publicSearchMatchIndex = nil
+            } else if jumpToLatest {
+                publicSearchMatchIndex = latest.count - 1
+                publicSearchJumpNonce &+= 1
+            } else if let previousActiveID, let keptIndex = latest.firstIndex(of: previousActiveID) {
+                publicSearchMatchIndex = keptIndex
+            } else {
+                publicSearchMatchIndex = min(publicSearchMatchIndex ?? (latest.count - 1), latest.count - 1)
+            }
+        }
     }
 
     private func headerView(
@@ -905,7 +941,9 @@ struct ContentView: View {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         isPublicSearchPresented.toggle()
                         if !isPublicSearchPresented {
+                            publicSearchTask?.cancel()
                             publicSearchQuery = ""
+                            publicSearchMatches = []
                             publicSearchMatchIndex = nil
                         }
                     }
@@ -917,6 +955,8 @@ struct ContentView: View {
             )
 
             if isPublicSearchPresented {
+                let publicMessages = appEnvironmentModels.require("ContentView.publicSearchQuery")?.publicChatModel.messages ?? []
+                let timelineToken = "\(String(describing: locationChannelsModel.selectedChannel))|\(publicMessages.count)|\(publicMessages.first?.id ?? "")|\(publicMessages.last?.id ?? "")|\(publicMessages.last?.content.utf8.count ?? 0)"
                 ChatSearchBar(
                     query: $publicSearchQuery,
                     matchCount: matches.count,
@@ -941,18 +981,19 @@ struct ContentView: View {
                     },
                     onClose: {
                         withAnimation(.easeInOut(duration: 0.18)) {
+                            publicSearchTask?.cancel()
                             isPublicSearchPresented = false
                             publicSearchQuery = ""
+                            publicSearchMatches = []
                             publicSearchMatchIndex = nil
                         }
                     }
                 )
-                .onChange(of: publicSearchQuery) { newQuery in
-                    let latest = appEnvironmentModels.require("ContentView.publicSearchQuery").map {
-                        MessageInteractionCodec.matchingMessageIDs(in: $0.publicChatModel.messages, query: newQuery)
-                    } ?? []
-                    publicSearchMatchIndex = latest.isEmpty ? nil : latest.count - 1
-                    publicSearchJumpNonce &+= 1
+                .onChange(of: publicSearchQuery) { _, newQuery in
+                    schedulePublicSearch(for: newQuery, jumpToLatest: true)
+                }
+                .onChange(of: timelineToken) { _, _ in
+                    schedulePublicSearch(for: publicSearchQuery, jumpToLatest: false)
                 }
             }
 
@@ -972,11 +1013,7 @@ struct ContentView: View {
     }
 
     private var usesOverlayChrome: Bool {
-        guard usesGlassLayout else { return false }
-        if #available(iOS 17.0, macOS 14.0, *) {
-            return true
-        }
-        return false
+        usesGlassLayout
     }
 
     private var glassTopContentInset: CGFloat {

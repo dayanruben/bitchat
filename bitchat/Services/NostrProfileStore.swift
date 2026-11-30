@@ -16,6 +16,7 @@ import BitFoundation
 import BitLogger
 import Combine
 import Foundation
+import Observation
 #if os(iOS)
 import UIKit
 #endif
@@ -33,6 +34,11 @@ struct NostrProfileStoreDependencies {
     /// Whether at least one default relay is currently connected. Used on EOSE
     /// to distinguish a real empty response from a pre-Tor connectivity timeout.
     var isAnyDefaultRelayConnected: @MainActor () -> Bool = { true }
+    /// Event-driven relay connectivity stream so offline profile retries wake up
+    /// immediately when a relay connects instead of polling on a 5s timer.
+    var defaultRelayConnectedUpdates: @MainActor () -> AnyPublisher<Bool, Never> = {
+        Empty().eraseToAnyPublisher()
+    }
 
     static let live = NostrProfileStoreDependencies(
         subscribe: { filter, id, handler, onEOSE in
@@ -56,12 +62,18 @@ struct NostrProfileStoreDependencies {
         now: Date.init,
         isAnyDefaultRelayConnected: {
             NostrRelayManager.shared.isConnected
+        },
+        defaultRelayConnectedUpdates: {
+            NostrRelayManager.shared.$isConnected
+                .removeDuplicates()
+                .eraseToAnyPublisher()
         }
     )
 }
 
+@Observable
 @MainActor
-final class NostrProfileStore: ObservableObject {
+final class NostrProfileStore {
     struct OwnPublicProfile: Codable, Equatable, Sendable {
         var isEnabled: Bool = false
         var displayName: String = ""
@@ -90,19 +102,19 @@ final class NostrProfileStore: ObservableObject {
     private static let maxCachedProfiles = 500
     private static let fetchCooldownSeconds: TimeInterval = 10 * 60
 
-    @Published private(set) var ownProfile: OwnPublicProfile = OwnPublicProfile()
-    @Published private(set) var profiles: [String: CachedProfile] = [:]
+    private(set) var ownProfile: OwnPublicProfile = OwnPublicProfile()
+    private(set) var profiles: [String: CachedProfile] = [:]
 
-    private let keychain: KeychainManagerProtocol
-    private let dependencies: NostrProfileStoreDependencies
-    private var fetchOrder: [String] = []
-    private var lastRequestedAt: [String: Date] = [:]
-    private var activeSubscriptionIDs: Set<String> = []
-    private var pendingRetryPubkeys: Set<String> = []
-    private var connectivityRetryTimer: Timer?
-    private var loadUnavailable = false
+    @ObservationIgnored private let keychain: KeychainManagerProtocol
+    @ObservationIgnored private let dependencies: NostrProfileStoreDependencies
+    @ObservationIgnored private var fetchOrder: [String] = []
+    @ObservationIgnored private var lastRequestedAt: [String: Date] = [:]
+    @ObservationIgnored private var activeSubscriptionIDs: Set<String> = []
+    @ObservationIgnored private var pendingRetryPubkeys: Set<String> = []
+    @ObservationIgnored private var connectivityCancellable: AnyCancellable?
+    @ObservationIgnored private var loadUnavailable = false
     #if os(iOS)
-    private var unlockObserver: NSObjectProtocol?
+    @ObservationIgnored private var unlockObserver: NSObjectProtocol?
     #endif
 
     init(
@@ -126,7 +138,7 @@ final class NostrProfileStore: ObservableObject {
     }
 
     deinit {
-        connectivityRetryTimer?.invalidate()
+        connectivityCancellable?.cancel()
         #if os(iOS)
         if let unlockObserver {
             NotificationCenter.default.removeObserver(unlockObserver)
@@ -189,7 +201,7 @@ final class NostrProfileStore: ObservableObject {
             ingestMetadataEvent(event)
             return true
         } catch {
-            SecureLogger.error("NostrProfileStore: failed to publish kind-0 metadata: \(error)", category: .session)
+            SecureLogger.error("NostrProfileStore: failed to publish kind-0 metadata: \(error)", category: .nostr)
             return false
         }
     }
@@ -264,25 +276,27 @@ final class NostrProfileStore: ObservableObject {
     }
 
     private func scheduleConnectivityRetry() {
-        guard connectivityRetryTimer == nil else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                guard !self.pendingRetryPubkeys.isEmpty else {
-                    self.connectivityRetryTimer?.invalidate()
-                    self.connectivityRetryTimer = nil
-                    return
-                }
-                guard self.dependencies.isAnyDefaultRelayConnected() else { return }
-                let retryList = Array(self.pendingRetryPubkeys)
-                self.pendingRetryPubkeys.removeAll(keepingCapacity: false)
-                self.connectivityRetryTimer?.invalidate()
-                self.connectivityRetryTimer = nil
-                self.ensureProfiles(for: retryList)
-            }
+        guard connectivityCancellable == nil else { return }
+        if dependencies.isAnyDefaultRelayConnected() {
+            flushPendingRetries()
+            return
         }
-        timer.tolerance = 1.0
-        connectivityRetryTimer = timer
+        connectivityCancellable = dependencies.defaultRelayConnectedUpdates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] connected in
+                guard let self, connected else { return }
+                self.flushPendingRetries()
+            }
+    }
+
+    private func flushPendingRetries() {
+        connectivityCancellable?.cancel()
+        connectivityCancellable = nil
+        guard !pendingRetryPubkeys.isEmpty,
+              dependencies.isAnyDefaultRelayConnected() else { return }
+        let retryList = Array(pendingRetryPubkeys)
+        pendingRetryPubkeys.removeAll(keepingCapacity: false)
+        ensureProfiles(for: retryList)
     }
 
     func ingestMetadataEvent(_ event: NostrEvent) {
@@ -304,8 +318,8 @@ final class NostrProfileStore: ObservableObject {
     /// Panic-wipe hook: close active profile REQs, clear cached profiles, and
     /// delete the opt-in public profile from Keychain.
     func resetForPanic() {
-        connectivityRetryTimer?.invalidate()
-        connectivityRetryTimer = nil
+        connectivityCancellable?.cancel()
+        connectivityCancellable = nil
         pendingRetryPubkeys.removeAll(keepingCapacity: false)
         loadUnavailable = false
         for subID in activeSubscriptionIDs {
@@ -354,7 +368,7 @@ final class NostrProfileStore: ObservableObject {
                 accessible: nil
             )
         } catch {
-            SecureLogger.error("NostrProfileStore: failed to save own profile: \(error)", category: .session)
+            SecureLogger.error("NostrProfileStore: failed to save own profile: \(error)", category: .nostr)
         }
     }
 }
