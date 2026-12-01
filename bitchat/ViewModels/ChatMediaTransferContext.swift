@@ -40,7 +40,6 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
     var canSendMediaInCurrentContext: Bool { get }
     var selectedPrivateChatPeer: PeerID? { get }
     func nicknameForPeer(_ peerID: PeerID) -> String
-    func currentPublicSender() -> (name: String, peerID: PeerID)
 
     // MARK: Message state
     /// Appends a private message via the single-writer store intent.
@@ -76,7 +75,7 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
         for peerID: PeerID,
         transferId: String,
         messageID: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
     func cancelLegacyPrivateMediaConsent(transferId: String, messageID: String)
     func sendFilePrivate(
@@ -96,11 +95,22 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
     /// completion only after the entire batch is durably tombstoned.
     func persistDeletedPrivateMedia(
         messageIDs: [String],
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
     /// Whether any current private-chat copy of this stable ID came from a
     /// remote peer and therefore requires a receiver tombstone.
     func requiresPrivateMediaTombstone(messageID: String) -> Bool
+
+    // MARK: Encrypted remote media (Blossom over Nostr for remote DMs & groups)
+    func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool
+    func currentNostrIdentityForMedia() -> NostrIdentity?
+    func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID)
+}
+
+extension ChatMediaTransferContext {
+    func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool { !peerID.isGroup }
+    func currentNostrIdentityForMedia() -> NostrIdentity? { nil }
+    func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID) {}
 }
 
 extension ChatViewModel: ChatMediaTransferContext {
@@ -146,7 +156,7 @@ extension ChatViewModel: ChatMediaTransferContext {
         for peerID: PeerID,
         transferId: String,
         messageID: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         enqueueLegacyPrivateMediaConsent(
             for: peerID,
@@ -195,6 +205,34 @@ extension ChatViewModel: ChatMediaTransferContext {
 
     func cancelTransfer(_ transferId: String) {
         fileTransport?.cancelTransfer(transferId)
+    }
+
+    func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool {
+        guard !peerID.isGroup else { return false }
+        if meshService.isPeerConnected(peerID) || meshService.isPeerReachable(peerID) {
+            return true
+        }
+        // Only switch to encrypted Blossom over Nostr when the network gate is
+        // active and this peer actually has a direct Nostr route; otherwise keep
+        // the local BLE Noise media path (including offline BLE-only peers).
+        guard NetworkActivationService.shared.activationAllowed,
+              hasDirectNostrRoute(for: peerID) else {
+            return true
+        }
+        return false
+    }
+
+    func currentNostrIdentityForMedia() -> NostrIdentity? {
+        guard NetworkActivationService.shared.activationAllowed else { return nil }
+        return try? idBridge.getCurrentNostrIdentity()
+    }
+
+    func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID) {
+        if peerID.isGroup {
+            groupCoordinator.sendGroupMessage(marker, to: peerID)
+        } else {
+            privateConversationCoordinator.sendPrivateMessage(marker, to: peerID)
+        }
     }
 
     func removeUntombstonedMediaMessage(withID messageID: String) {
@@ -258,7 +296,7 @@ extension ChatViewModel: ChatMediaTransferContext {
 
     func persistDeletedPrivateMedia(
         messageIDs: [String],
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         guard !messageIDs.isEmpty else {
             completion(true)

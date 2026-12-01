@@ -15,7 +15,7 @@ struct MessageRowView: View, Equatable {
     let privatePeer: PeerID?
     let reactions: [AggregatedReaction]
     let isHighlighted: Bool
-    @Binding var imagePreviewURL: URL?
+    let groupPosition: MessageGroupPosition
     @Binding var showSidebar: Bool
     let onInsertMention: (String) -> Void
     let onReply: (MessageReplyTarget) -> Void
@@ -28,7 +28,7 @@ struct MessageRowView: View, Equatable {
         privatePeer: PeerID?,
         reactions: [AggregatedReaction],
         isHighlighted: Bool,
-        imagePreviewURL: Binding<URL?>,
+        groupPosition: MessageGroupPosition = .standalone,
         showSidebar: Binding<Bool>,
         onInsertMention: @escaping (String) -> Void,
         onReply: @escaping (MessageReplyTarget) -> Void,
@@ -41,7 +41,7 @@ struct MessageRowView: View, Equatable {
         self.privatePeer = privatePeer
         self.reactions = reactions
         self.isHighlighted = isHighlighted
-        self._imagePreviewURL = imagePreviewURL
+        self.groupPosition = groupPosition
         self._showSidebar = showSidebar
         self.onInsertMention = onInsertMention
         self.onReply = onReply
@@ -55,6 +55,7 @@ struct MessageRowView: View, Equatable {
             && lhs.privatePeer == rhs.privatePeer
             && lhs.reactions == rhs.reactions
             && lhs.isHighlighted == rhs.isHighlighted
+            && lhs.groupPosition == rhs.groupPosition
     }
 
     var body: some View {
@@ -135,18 +136,37 @@ struct MessageRowView: View, Equatable {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 2)
+            .padding(.top, theme.usesGlassChrome ? (groupPosition.isFirstInGroup ? 4 : 1) : 2)
+            .padding(.bottom, theme.usesGlassChrome ? (groupPosition.isLastInGroup ? 4 : 1) : 2)
     }
 
     @ViewBuilder
     private var rowContent: some View {
         if message.sender == "system" {
-            Text(conversationUIModel.formatMessage(message, colorScheme: colorScheme, theme: theme))
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        } else if let media = conversationUIModel.mediaAttachment(for: message) {
-            VStack(alignment: .leading, spacing: 4) {
-                MediaMessageView(message: message, media: media, imagePreviewURL: $imagePreviewURL)
+            if theme.usesGlassChrome {
+                Text(verbatim: message.content)
+                    .bitchatFont(size: 12, weight: .medium)
+                    .foregroundColor(palette.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+            } else {
+                Text(conversationUIModel.formatMessage(message, colorScheme: colorScheme, theme: theme))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else if EncryptedRemoteMedia.allowsAutomaticFetch(message: message, privatePeer: privatePeer),
+                  let remoteMedia = EncryptedRemoteMedia.parseMarker(from: message.content) {
+            let isFromMe = conversationUIModel.isSentByCurrentUser(message)
+            VStack(alignment: theme.usesGlassChrome && isFromMe ? .trailing : .leading, spacing: 4) {
+                EncryptedRemoteMediaMessageView(
+                    message: message,
+                    descriptor: remoteMedia,
+                    privatePeer: privatePeer,
+                    groupPosition: groupPosition
+                )
                 if !reactions.isEmpty {
                     MessageReactionChipsView(reactions: reactions, onToggleReaction: onReact)
                 }
@@ -155,15 +175,38 @@ struct MessageRowView: View, Equatable {
             .padding(.horizontal, isHighlighted ? 6 : 0)
             .background(
                 isHighlighted
-                    ? RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    ? RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(palette.accent.opacity(0.16))
+                    : nil
+            )
+        } else if let media = conversationUIModel.mediaAttachment(for: message) {
+            let isFromMe = conversationUIModel.isMediaMessageFromCurrentUser(message)
+            VStack(alignment: theme.usesGlassChrome && isFromMe ? .trailing : .leading, spacing: 4) {
+                MediaMessageView(
+                    message: message,
+                    media: media,
+                    privatePeer: privatePeer,
+                    groupPosition: groupPosition
+                )
+                if !reactions.isEmpty {
+                    MessageReactionChipsView(reactions: reactions, onToggleReaction: onReact)
+                }
+            }
+            .padding(.vertical, isHighlighted ? 4 : 0)
+            .padding(.horizontal, isHighlighted ? 6 : 0)
+            .background(
+                isHighlighted
+                    ? RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(palette.accent.opacity(0.16))
                     : nil
             )
         } else {
             TextMessageView(
                 message: message,
+                privatePeer: privatePeer,
                 reactions: reactions,
                 isHighlighted: isHighlighted,
+                groupPosition: groupPosition,
                 onToggleReaction: onReact,
                 onTapQuote: onTapQuote
             )

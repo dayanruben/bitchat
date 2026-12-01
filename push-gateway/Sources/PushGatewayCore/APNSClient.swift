@@ -75,6 +75,7 @@ public final class APNSClient: @unchecked Sendable {
     public typealias RequestSender = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
 
     private let config: APNSConfiguration
+    public var defaultBundleID: String { config.defaultBundleID }
     private let signingKey: P256.Signing.PrivateKey
     private let sendRequest: RequestSender
     private let lock = NSLock()
@@ -161,6 +162,18 @@ public final class APNSClient: @unchecked Sendable {
         return jwt
     }
 
+    /// Validates a bundle identifier suitable for the `apns-topic` header (no control/whitespace chars).
+    public static func isValidBundleID(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 128 else { return false }
+        return value.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) // 0-9
+                || (b >= 0x41 && b <= 0x5A) // A-Z
+                || (b >= 0x61 && b <= 0x7A) // a-z
+                || b == 0x2E // .
+                || b == 0x2D // -
+        }
+    }
+
     /// Sends a zero-knowledge wake-up push to APNs.
     /// Never includes message plaintext or sender identity.
     /// Optionally forwards the already-encrypted opaque kind-1059 gift-wrap fields
@@ -187,7 +200,12 @@ public final class APNSClient: @unchecked Sendable {
         }
 
         let jwt = try providerJWT(now: now)
-        let topic = (bundleID?.isEmpty == false) ? bundleID! : config.defaultBundleID
+        let topic: String
+        if let candidate = bundleID, Self.isValidBundleID(candidate) {
+            topic = candidate
+        } else {
+            topic = config.defaultBundleID
+        }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -196,6 +214,9 @@ public final class APNSClient: @unchecked Sendable {
         request.setValue(silentOnly ? "background" : "alert", forHTTPHeaderField: "apns-push-type")
         request.setValue(silentOnly ? "5" : "10", forHTTPHeaderField: "apns-priority")
         request.setValue("0", forHTTPHeaderField: "apns-expiration")
+        if let collapseID = Self.collapseID(forEventID: eventID) {
+            request.setValue(collapseID, forHTTPHeaderField: "apns-collapse-id")
+        }
 
         var payload: [String: Any]
         if silentOnly {
@@ -248,6 +269,18 @@ public final class APNSClient: @unchecked Sendable {
             return .invalidToken(reason: reason)
         }
         return .failed(statusCode: response.statusCode, reason: reason)
+    }
+
+    /// Returns an APNs-safe `apns-collapse-id` (max 64 UTF-8 bytes) for a Nostr event ID,
+    /// so brief multi-region ownership overlaps during topology changes collapse cleanly on APNs.
+    public static func collapseID(forEventID eventID: String) -> String? {
+        let trimmed = eventID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "test-push" else { return nil }
+        if trimmed.utf8.count <= 64 {
+            return trimmed
+        }
+        let digest = SHA256.hash(data: Data(trimmed.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     public static func base64URL(_ data: Data) -> String {

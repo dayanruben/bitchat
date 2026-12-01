@@ -46,7 +46,7 @@ struct BitchatApp: App {
         return defaultsProvider(groupID)
     }
 
-    @StateObject private var runtime: AppRuntime
+    @State private var runtime: AppRuntime
     @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
     #if os(iOS)
     @Environment(\.scenePhase) var scenePhase
@@ -60,7 +60,7 @@ struct BitchatApp: App {
         // first-launch defaults or initialize networking, so 1.x upgrades keep
         // their existing Tor and RAM-only posture until the user chooses a mode.
         PrivacyModeSettings.migrateLegacyInstallIfNeeded()
-        _runtime = StateObject(wrappedValue: AppRuntime())
+        _runtime = State(initialValue: AppRuntime())
         UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
     }
 
@@ -109,8 +109,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     weak var runtime: AppRuntime?
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        // Installed before the first resign-active so the app-switcher snapshot
-        // never captures an open conversation.
+        // Installed before the first background transition so the app-switcher
+        // snapshot never captures an open conversation when privacy cover is active.
         PrivacyScreen.shared.install()
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: PushWakeupSettings.bgRefreshTaskIdentifier,
@@ -183,9 +183,9 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
 }
 #endif
 
-final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     static let shared = NotificationDelegate()
-    weak var runtime: AppRuntime?
+    @MainActor weak var runtime: AppRuntime?
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
         let identifier = response.notification.request.identifier
@@ -214,7 +214,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
         let identifier = notification.request.identifier
         let userInfo = notification.request.content.userInfo
 
-        Task {
+        Task { @MainActor in
             let options = await self.runtime?.presentationOptions(
                 forNotificationIdentifier: identifier,
                 userInfo: userInfo

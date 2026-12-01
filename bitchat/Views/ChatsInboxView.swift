@@ -20,6 +20,7 @@ struct ChatsInboxView: View {
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
+    @Environment(\.isSplitLayout) private var isSplitLayout
     @ThemedPalette private var palette
 
     let navItems: [SectionNavItem<AppRootTab>]
@@ -85,28 +86,11 @@ struct ChatsInboxView: View {
 
     private var topBar: some View {
         AppTopBar {
-            HStack(spacing: 8) {
-                SectionNavMenu(
-                    currentTab: .chats,
-                    items: navItems,
-                    onSelect: onSelectTab
-                )
-
-                Button {
-                    appChromeModel.presentAppInfo(pane: .settings)
-                } label: {
-                    Text(verbatim: "@\(appChromeModel.nickname)")
-                        .bitchatFont(size: 12, weight: .medium)
-                        .foregroundColor(palette.secondary)
-                        .lineLimit(1)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(palette.cardBackground)
-                        .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Accessibility label for profile and settings"))
-            }
+            SectionNavMenu(
+                currentTab: .chats,
+                items: navItems,
+                onSelect: onSelectTab
+            )
         } trailing: {
             TopBarIconButton(
                 systemImage: "person.badge.plus",
@@ -305,11 +289,17 @@ struct ChatsInboxView: View {
             }
 
             ForEach(displayedRows) { row in
+                let isSelected = isSplitLayout && privateConversationModel.selectedPeerID == row.peerID
                 VStack(spacing: 0) {
                     Button {
                         privateConversationModel.openConversation(for: row.peerID)
                     } label: {
                         inboxRowView(row)
+                            .background(
+                                isSelected
+                                    ? palette.accent.opacity(0.14)
+                                    : Color.clear
+                            )
                     }
                     .buttonStyle(.plain)
 

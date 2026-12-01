@@ -1,6 +1,7 @@
 import BitFoundation
 import Combine
 import Foundation
+import Observation
 import SwiftUI
 import Tor
 import UserNotifications
@@ -36,26 +37,62 @@ struct AppRuntimeDependencies {
     var clearDeliveredNotifications: (Set<String>) -> Void = {
         NotificationService.shared.removeDeliveredNotifications(forThreadIdentifiers: $0)
     }
-    var consumePushAuthenticatedHandoff: (_ id: String, _ expectedRecipientPubkeyHex: String) -> PushAuthenticatedHandoff? = { id, expectedRecipient in
+    var consumePushAuthenticatedHandoff: (_ id: String, _ expectedRecipientPubkeyHex: String, _ nostrPrivateKey: Data) -> PushAuthenticatedHandoff? = { id, expectedRecipient, nostrPrivateKey in
         PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
             id: id,
-            expectedRecipientPubkeyHex: expectedRecipient
+            expectedRecipientPubkeyHex: expectedRecipient,
+            nostrPrivateKey: nostrPrivateKey
         )
     }
-    #if os(iOS)
     var activationAllowed: () -> Bool = { NetworkActivationService.shared.activationAllowed }
     var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
     var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
+    #if os(iOS)
+    var connectNostrRelays: () -> Void = { NostrRelayManager.shared.connect() }
+    #endif
     var resetAllNostrConnections: () -> Void = { NostrRelayManager.shared.resetAllConnections() }
     var rebuildTorURLSession: () -> Void = { TorURLSession.shared.rebuild() }
+    var configurePushExtensionSyncProviders: (
+        _ blockedNostrPubkeys: @escaping () -> Set<String>,
+        _ isFingerprintBlocked: @escaping (String) -> Bool,
+        _ nostrKeyMapping: @escaping () -> [PeerID: String]
+    ) -> Void = { blocked, fpBlocked, keyMap in
+        PushWakeupService.shared.configureExtensionSyncProviders(
+            blockedNostrPubkeys: blocked,
+            isFingerprintBlocked: fpBlocked,
+            nostrKeyMapping: keyMap
+        )
+    }
+    var refreshPushRegistrationIfNeeded: () async -> Void = {
+        await PushWakeupService.shared.refreshRegistrationIfNeeded()
+    }
+    var addCrewInviteFavorite: (_ noiseKey: Data, _ nostrNpub: String?, _ nickname: String) -> Void = { noiseKey, npub, nickname in
+        FavoritesPersistenceService.shared.addFavorite(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: npub,
+            peerNickname: nickname
+        )
+    }
+    var hasLinkedDevices: () -> Bool = { DeviceLinkingService.shared.hasLinkedDevices }
+    var syncPendingCashuWithMints: () async -> Void = {
+        await CashuWalletStore.shared.syncPendingWithMints()
+    }
+    #if os(iOS)
+    var performPushBackgroundWakeFetch: (_ budgetSeconds: TimeInterval, _ work: @escaping () async -> Int) async -> PushWakeupFetchOutcome = { budget, work in
+        await PushWakeupService.shared.performBackgroundWakeFetch(budgetSeconds: budget, fetchAction: work)
+    }
+    #endif
+    #if os(iOS)
     var torIsReady: () -> Bool = { TorManager.shared.isReady }
     var setTorAppForeground: (Bool) -> Void = { TorManager.shared.setAppForeground($0) }
+    #endif
     var torGoDormantOnBackground: () -> Void = { TorManager.shared.goDormantOnBackground() }
     var torEnsureRunningOnForeground: () -> Void = { TorManager.shared.ensureRunningOnForeground() }
     var torAwaitReady: (_ timeout: TimeInterval) async -> Bool = { timeout in
         await TorManager.shared.awaitReady(timeout: timeout)
     }
-    var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefresh() }
+    #if os(iOS)
+    var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefresh(force: true) }
     #endif
 
     static func live() -> AppRuntimeDependencies {
@@ -94,8 +131,9 @@ struct AppRuntimeDependencies {
     }
 }
 
+@Observable
 @MainActor
-final class AppRuntime: ObservableObject {
+final class AppRuntime {
     let chatViewModel: ChatViewModel
     /// Single source of truth for conversation message state and selection
     /// (docs/CONVERSATION-STORE-DESIGN.md). Owned here; the feature models
@@ -124,8 +162,8 @@ final class AppRuntime: ObservableObject {
     #if os(iOS)
     private var didHandleInitialActive = false
     private var didEnterBackground = false
-    private var foregroundTorReconnectTask: Task<Void, Never>?
     #endif
+    private var foregroundTorReconnectTask: Task<Void, Never>?
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
@@ -135,6 +173,7 @@ final class AppRuntime: ObservableObject {
     ) {
         if !TestEnvironment.isRunningTests {
             PrivacyModeSettings.migrateLegacyInstallIfNeeded()
+            MeshSightingsTracker.removeLegacyKeys()
         }
         let dependencies = dependencies ?? .live()
         self.idBridge = idBridge
@@ -155,10 +194,10 @@ final class AppRuntime: ObservableObject {
             locationManager: locationManager
         )
         let chatVMForPush = self.chatViewModel
-        PushWakeupService.shared.configureExtensionSyncProviders(
-            blockedNostrPubkeys: { identityManager.getBlockedNostrPubkeys() },
-            isFingerprintBlocked: { identityManager.isBlocked(fingerprint: $0) },
-            nostrKeyMapping: { [weak chatVMForPush] in chatVMForPush?.nostrKeyMapping ?? [:] }
+        dependencies.configurePushExtensionSyncProviders(
+            { identityManager.getBlockedNostrPubkeys() },
+            { identityManager.isBlocked(fingerprint: $0) },
+            { [weak chatVMForPush] in chatVMForPush?.nostrKeyMapping ?? [:] }
         )
         let chatVMForPublicModel = self.chatViewModel
         self.publicChatModel = PublicChatModel(
@@ -261,24 +300,21 @@ final class AppRuntime: ObservableObject {
             dependencies.requestNotificationAuthorization()
         }
         dependencies.configureVerification(chatViewModel.meshService)
-        announceInitialTorStatusIfNeeded()
 
         let buildQR = dependencies.buildMyQRString
-        Task(priority: .utility) { [weak self] in
-            guard let self else { return }
-            let nickname = await MainActor.run { self.chatViewModel.nickname }
-            let npub = await MainActor.run {
-                try? self.idBridge.getCurrentNostrIdentity()?.npub
-            }
-            await MainActor.run {
-                _ = buildQR(nickname, npub)
-            }
+        let initialNickname = chatViewModel.nickname
+        let initialNpub = try? idBridge.getCurrentNostrIdentity()?.npub
+        Task { @MainActor in
+            _ = buildQR(initialNickname, initialNpub)
         }
 
         dependencies.startNetworkActivation()
+        announceInitialTorStatusIfNeeded()
         dependencies.startGeohashPresence()
         checkForSharedContent()
         dependencies.performMediaMaintenance()
+        let refreshPush = dependencies.refreshPushRegistrationIfNeeded
+        Task { await refreshPush() }
     }
 
     func handleOpenURL(_ url: URL) {
@@ -291,10 +327,10 @@ final class AppRuntime: ObservableObject {
             return
         }
         if let crewInvite = CrewInvite.parse(url: url) {
-            FavoritesPersistenceService.shared.addFavorite(
-                peerNoisePublicKey: crewInvite.inviterNoisePublicKey,
-                peerNostrPublicKey: crewInvite.inviterNostrNpub,
-                peerNickname: crewInvite.inviterNickname
+            dependencies.addCrewInviteFavorite(
+                crewInvite.inviterNoisePublicKey,
+                crewInvite.inviterNostrNpub,
+                crewInvite.inviterNickname
             )
             chatViewModel.addSystemMessage(
                 String(
@@ -322,22 +358,20 @@ final class AppRuntime: ObservableObject {
         guard chatViewModel.networkActivationAllowed else { return }
         chatViewModel.handleDidBecomeActive()
         checkForSharedContent()
+        let hasLinked = dependencies.hasLinkedDevices
         chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
-            DeviceLinkingService.shared.hasLinkedDevices
+            hasLinked()
         }
-        Task { await CashuWalletStore.shared.syncPendingWithMints() }
+        let syncCashu = dependencies.syncPendingCashuWithMints
+        let refreshPush = dependencies.refreshPushRegistrationIfNeeded
+        Task { await syncCashu() }
+        Task { await refreshPush() }
     }
 
     #if os(macOS)
     func handleMacDidBecomeActiveNotification() {
         chatViewModel.setAppActive(true)
-        guard chatViewModel.networkActivationAllowed else { return }
-        chatViewModel.handleDidBecomeActive()
-        checkForSharedContent()
-        chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
-            DeviceLinkingService.shared.hasLinkedDevices
-        }
-        Task { await CashuWalletStore.shared.syncPendingWithMints() }
+        handleDidBecomeActiveNotification()
     }
     #endif
 
@@ -346,15 +380,18 @@ final class AppRuntime: ObservableObject {
     /// Nostr DM relays, lets inbound kind-1059 envelopes decrypt & post local
     /// notifications, flushes encrypted history, and disconnects cleanly.
     func handleSilentPushWakeup(userInfo _: [AnyHashable: Any]) async -> PushWakeupFetchOutcome {
-        await PushWakeupService.shared.performBackgroundWakeFetch(budgetSeconds: 18.0) { [weak self] in
+        let connectRelays = dependencies.connectNostrRelays
+        let disconnectRelays = dependencies.disconnectNostrRelays
+        return await dependencies.performPushBackgroundWakeFetch(18.0) { [weak self] in
             guard let self else { return 0 }
+            await self.chatViewModel.deduplicationService.waitForPersistedNostrEventsLoaded()
             let beforeUnread = self.chatViewModel.unreadPrivateMessages.count
-            NostrRelayManager.shared.connect()
+            connectRelays()
             self.chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
             try? await Task.sleep(for: .seconds(6))
             self.chatViewModel.flushPersistedPrivateHistorySynchronously()
             if !self.chatViewModel.isAppActive {
-                NostrRelayManager.shared.disconnect()
+                disconnectRelays()
             }
             let afterUnread = self.chatViewModel.unreadPrivateMessages.count
             return max(0, afterUnread - beforeUnread)
@@ -396,18 +433,23 @@ final class AppRuntime: ObservableObject {
 
         case .active:
             chatViewModel.setAppActive(true)
-            guard chatViewModel.networkActivationAllowed else { return }
-            chatViewModel.meshService.startServices()
+            // Always restore foreground state and BLE mesh before checking the
+            // internet activation gate: returning from background while offline
+            // must never trap `TorManager.isAppForeground == false` or leave
+            // offline BLE mesh stopped.
             dependencies.setTorAppForeground(true)
+            chatViewModel.meshService.startServices()
+            let wasInBackground = didEnterBackground
+            didHandleInitialActive = true
+            didEnterBackground = false
+            guard chatViewModel.networkActivationAllowed else { return }
 
             let reconnectAction = Self.resolveForegroundNostrReconnectAction(
-                didEnterBackground: didEnterBackground,
+                didEnterBackground: wasInBackground,
                 activationAllowed: dependencies.activationAllowed(),
                 userTorEnabled: dependencies.userTorEnabled(),
                 torAutoStartAllowed: dependencies.torIsAutoStartAllowed()
             )
-            didHandleInitialActive = true
-            didEnterBackground = false
 
             foregroundTorReconnectTask?.cancel()
             foregroundTorReconnectTask = nil
@@ -424,7 +466,7 @@ final class AppRuntime: ObservableObject {
                 }
                 foregroundTorReconnectTask = Task { @MainActor [weak self] in
                     guard let self else { return }
-                    let ready = await self.dependencies.torAwaitReady(60)
+                    let ready = await self.dependencies.torAwaitReady(TorManager.defaultBootstrapTimeout)
                     guard !Task.isCancelled,
                           ready,
                           !self.didEnterBackground,
@@ -454,10 +496,8 @@ final class AppRuntime: ObservableObject {
     #endif
 
     func applicationWillTerminate() {
-        #if os(iOS)
         foregroundTorReconnectTask?.cancel()
         foregroundTorReconnectTask = nil
-        #endif
         chatViewModel.flushPersistedPrivateHistorySynchronously()
         chatViewModel.applicationWillTerminate()
     }
@@ -488,8 +528,12 @@ final class AppRuntime: ObservableObject {
             appChromeModel.dismissWalkieTalkie()
             appChromeModel.requestRootTab(.chats)
             if let handoffID = userInfo["bitchat_handoff_id"] as? String,
-               let currentRecipientHex = (try? idBridge.getCurrentNostrIdentity())?.publicKeyHex.lowercased(),
-               let handoff = dependencies.consumePushAuthenticatedHandoff(handoffID, currentRecipientHex) {
+               let currentIdentity = try? idBridge.getCurrentNostrIdentity(),
+               let handoff = dependencies.consumePushAuthenticatedHandoff(
+                   handoffID,
+                   currentIdentity.publicKeyHex.lowercased(),
+                   currentIdentity.privateKey
+               ) {
                 let senderHex = handoff.senderPubkeyHex.lowercased()
                 let targetPeerID = PeerID(str: handoff.peerID) ?? PeerID(nostr_: senderHex)
                 chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
@@ -723,8 +767,44 @@ private extension AppRuntime {
                 self?.chatViewModel.setAppActive(false)
             }
             .store(in: &cancellables)
+
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.handleMacSystemWake()
+            }
+            .store(in: &cancellables)
         #endif
     }
+
+    #if os(macOS)
+    private func handleMacSystemWake() {
+        guard chatViewModel.networkActivationAllowed,
+              dependencies.activationAllowed() else { return }
+        foregroundTorReconnectTask?.cancel()
+        foregroundTorReconnectTask = nil
+        dependencies.disconnectNostrRelays()
+        if dependencies.userTorEnabled() && dependencies.torIsAutoStartAllowed() {
+            dependencies.torGoDormantOnBackground()
+            dependencies.torEnsureRunningOnForeground()
+            foregroundTorReconnectTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let ready = await self.dependencies.torAwaitReady(TorManager.defaultBootstrapTimeout)
+                guard !Task.isCancelled,
+                      ready,
+                      self.chatViewModel.networkActivationAllowed,
+                      self.dependencies.activationAllowed(),
+                      self.dependencies.userTorEnabled() else { return }
+                self.foregroundTorReconnectTask = nil
+                self.dependencies.rebuildTorURLSession()
+                self.dependencies.resetAllNostrConnections()
+            }
+        } else {
+            dependencies.rebuildTorURLSession()
+            dependencies.resetAllNostrConnections()
+        }
+    }
+    #endif
 
     func checkForSharedContent() {
         _ = sharedContentImportModel.refresh(destination: currentSharedContentDestination)
@@ -761,12 +841,16 @@ private extension AppRuntime {
             return
         }
 
-        chatViewModel.resubscribeCurrentGeohash()
+        // `NostrRelayManager.disconnect()` preserves durable subscriptions and
+        // replays them automatically on reconnect; only re-subscribe if absent
+        // so foreground resume does not send redundant CLOSE + REQ frames.
+        chatViewModel.ensureCurrentGeohashSubscribed()
         chatViewModel.geoChannelCoordinator?.refreshSampling()
     }
 
     func announceInitialTorStatusIfNeeded() {
         if dependencies.torEnforced() &&
+            dependencies.userTorEnabled() &&
             !chatViewModel.torStatusAnnounced &&
             dependencies.torIsAutoStartAllowed() {
             chatViewModel.torStatusAnnounced = true
@@ -787,13 +871,23 @@ private extension AppRuntime {
             return false
         }()
 
+        #if os(iOS)
+        let splitLayoutShowsLocation = appChromeModel.splitLayoutShowsLocation
+        #else
+        let splitLayoutShowsLocation: Bool? = nil
+        #endif
+
         switch Self.resolveScreenshotResponse(
             isAppInfoPresented: appChromeModel.isAppInfoPresented,
             hasPrivateChatOpen: chatViewModel.selectedPrivateChatPeer != nil,
-            isLocationChannelActive: isLocationChannelActive
+            isLocationChannelActive: isLocationChannelActive,
+            splitLayoutShowsLocation: splitLayoutShowsLocation
         ) {
         case .warnLocally:
             appChromeModel.triggerScreenshotPrivacyWarning()
+        case .warnLocallyAndForwardToChat:
+            appChromeModel.triggerScreenshotPrivacyWarning()
+            chatViewModel.handleScreenshotCaptured()
         case .ignore:
             break
         case .forwardToChat:
@@ -818,6 +912,9 @@ extension AppRuntime {
     enum ScreenshotCaptureResponse: Equatable {
         /// Show the local location-privacy alert; nothing is sent anywhere.
         case warnLocally
+        /// Both a location surface and an open DM are visible side by side:
+        /// warn locally about the location and notify the DM peer.
+        case warnLocallyAndForwardToChat
         /// Do nothing. App Info holds no conversation or location content.
         case ignore
         /// Hand to the chat layer: a DM notice goes to the peer when a
@@ -834,9 +931,16 @@ extension AppRuntime {
     nonisolated static func resolveScreenshotResponse(
         isAppInfoPresented: Bool,
         hasPrivateChatOpen: Bool,
-        isLocationChannelActive: Bool
+        isLocationChannelActive: Bool,
+        splitLayoutShowsLocation: Bool? = nil
     ) -> ScreenshotCaptureResponse {
         if isAppInfoPresented { return .ignore }
+        if let splitLayoutShowsLocation {
+            if splitLayoutShowsLocation {
+                return hasPrivateChatOpen ? .warnLocallyAndForwardToChat : .warnLocally
+            }
+            return .forwardToChat
+        }
         // A geohash timeline screenshot still reveals a place — warn the
         // person taking it, locally.
         if !hasPrivateChatOpen, isLocationChannelActive { return .warnLocally }

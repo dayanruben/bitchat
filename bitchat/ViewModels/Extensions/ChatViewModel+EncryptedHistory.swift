@@ -66,6 +66,7 @@ extension ChatViewModel {
         historyPersistTask?.cancel()
         historyPersistTask = nil
         encryptedHistoryStore.clearPersistedHistory()
+        PushNotificationExtensionBridge.syncPersistPrivateHistory(false)
         if readReceiptsDefaults.object(forKey: "sentReadReceipts") != nil {
             readReceiptsDefaults.removeObject(forKey: "sentReadReceipts")
         }
@@ -364,6 +365,11 @@ extension ChatViewModel {
             if unreadSet.contains(rawPeerID) {
                 conversations.markUnread(convID)
             }
+        }
+        // If a chat was already open before async history restore finished,
+        // fold any authenticated short/stable alias that just loaded from disk.
+        if let selectedPeer = selectedPrivateChatPeer, !selectedPeer.isGroup, !selectedPeer.isGeoDM {
+            _ = consolidatePrivateMessages(for: selectedPeer)
         }
     }
 

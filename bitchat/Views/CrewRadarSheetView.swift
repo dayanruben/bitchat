@@ -70,17 +70,17 @@ struct CrewRadarSheetView: View {
             radarStore.pruneExpired()
             if !isStealthMode && radarStore.isSharingLocation(for: group.groupID) {
                 locationManager.setCrewCoordinateCaptureEnabled(true)
-                locationManager.beginLiveRefresh()
+                locationManager.beginLiveRefresh(owner: "crewRadar")
             }
         }
         .onDisappear {
             pendingPinBroadcast = false
-            locationManager.endLiveRefresh()
+            locationManager.endLiveRefresh(owner: "crewRadar")
         }
         .onChange(of: locationManager.permissionState) { _, newState in
             if newState == .authorized, !isStealthMode, radarStore.isSharingLocation(for: group.groupID) {
                 locationManager.setCrewCoordinateCaptureEnabled(true)
-                locationManager.beginLiveRefresh()
+                locationManager.beginLiveRefresh(owner: "crewRadar")
             }
         }
         .onChange(of: locationManager.latestCrewFixTimestamp) { _, _ in
@@ -193,11 +193,11 @@ struct CrewRadarSheetView: View {
                         locationManager.setCrewCoordinateCaptureEnabled(enabled)
                         if enabled {
                             locationManager.enableLocationChannels()
-                            locationManager.beginLiveRefresh()
+                            locationManager.beginLiveRefresh(owner: "crewRadar")
                             broadcastCurrentPinIfAvailable()
                         } else {
                             pendingPinBroadcast = false
-                            locationManager.endLiveRefresh()
+                            locationManager.endLiveRefresh(owner: "crewRadar")
                         }
                     }
                 )) {
@@ -355,12 +355,25 @@ struct CrewRadarSheetView: View {
             )
             parts.append("\(vec.formattedDistance) \(vec.cardinalDirection)")
         } else if pin.location != nil {
-            parts.append("GPS pin")
+            parts.append(String(localized: "crew.radar.gps_pin", defaultValue: "GPS pin", comment: "Short label indicating a crew member shared a GPS location pin when distance cannot be computed"))
         }
         if let checkIn = pin.checkIn {
-            parts.append(checkIn.status.fallbackText)
+            parts.append("\(checkIn.status.emoji) \(localizedCheckInLabel(for: checkIn.status))")
         }
         return parts.joined(separator: " · ")
+    }
+
+    private func localizedCheckInLabel(for status: CrewCheckInStatus) -> String {
+        switch status {
+        case .safe:
+            return String(localized: "crew.checkin.safe", defaultValue: "I'm Safe", comment: "Crew check-in button for safe status")
+        case .moving:
+            return String(localized: "crew.checkin.moving", defaultValue: "Moving", comment: "Crew check-in button for moving status")
+        case .atMeetup:
+            return String(localized: "crew.checkin.meetup", defaultValue: "At Meetup", comment: "Crew check-in button for meetup status")
+        case .needHelp, .sos:
+            return String(localized: "crew.checkin.sos", defaultValue: "Need Help / SOS", comment: "Crew check-in button for SOS emergency status")
+        }
     }
 
     private func currentBeaconIfSharing(
@@ -389,7 +402,7 @@ struct CrewRadarSheetView: View {
         }
         locationManager.setCrewCoordinateCaptureEnabled(true)
         locationManager.enableLocationChannels()
-        locationManager.beginLiveRefresh()
+        locationManager.beginLiveRefresh(owner: "crewRadar")
         locationManager.refreshChannels()
         // Only broadcast immediately if we already have a fix from the last 10 seconds;
         // otherwise wait for CoreLocation to deliver a fresh fix and auto-send on arrival.

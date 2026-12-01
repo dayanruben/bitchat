@@ -41,7 +41,12 @@ struct CashuTokenDecoderTests {
         ]
         if let unit { json["unit"] = unit }
         if let memo { json["memo"] = memo }
-        let data = try! JSONSerialization.data(withJSONObject: json)
+        let data: Data
+        do {
+            data = try JSONSerialization.data(withJSONObject: json)
+        } catch {
+            fatalError("Failed to encode test V3 Cashu token: \(error)")
+        }
         return "cashuA" + base64URL(data)
     }
 
@@ -139,7 +144,7 @@ struct CashuTokenDecoderTests {
         #expect(info?.displayAmount == "5 sat")
     }
 
-    @Test func v3RejectsNonsenseAmounts() {
+    @Test func v3RejectsNonsenseAmounts() throws {
         // Negative and absurd amounts must not poison the sum
         let json: [String: Any] = [
             "token": [[
@@ -150,7 +155,7 @@ struct CashuTokenDecoderTests {
                 ]
             ] as [String: Any]]
         ]
-        let token = "cashuA" + base64URL(try! JSONSerialization.data(withJSONObject: json))
+        let token = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: json))
         #expect(CashuTokenDecoder.decode(token)?.amount == 3)
     }
 
@@ -219,7 +224,7 @@ struct CashuTokenDecoderTests {
         #expect(CashuTokenDecoder.decode(truncated, strict: true) == nil)
     }
 
-    @Test func strictRejectsAmountlessToken() {
+    @Test func strictRejectsAmountlessToken() throws {
         // A well-formed V3 token that carries no positive proof amount.
         let json: [String: Any] = [
             "token": [[
@@ -227,7 +232,7 @@ struct CashuTokenDecoderTests {
                 "proofs": [["amount": 0, "id": "x", "secret": "s", "C": "c"] as [String: Any]]
             ] as [String: Any]]
         ]
-        let token = "cashuA" + base64URL(try! JSONSerialization.data(withJSONObject: json))
+        let token = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: json))
         #expect(CashuTokenDecoder.decode(token)?.amount == nil)
         #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
     }
@@ -285,7 +290,7 @@ struct CashuTokenDecoderTests {
         #expect(CashuTokenDecoder.decode(huge) == nil)
     }
 
-    @Test func absurdAmountsFailClosed() {
+    @Test func absurdAmountsFailClosed() throws {
         // Each proof exceeds the per-proof sanity cap: skipped, no amount.
         let perProofJSON: [String: Any] = [
             "token": [[
@@ -293,7 +298,7 @@ struct CashuTokenDecoderTests {
                 "proofs": [["amount": Int64.max / 2, "id": "x", "secret": "s", "C": "c"] as [String: Any]]
             ] as [String: Any]]
         ]
-        let perProofToken = "cashuA" + base64URL(try! JSONSerialization.data(withJSONObject: perProofJSON))
+        let perProofToken = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: perProofJSON))
         #expect(CashuTokenDecoder.decode(perProofToken)?.amount == nil)
 
         // Individually plausible proofs whose *sum* overflows the cap: the
@@ -306,7 +311,7 @@ struct CashuTokenDecoderTests {
                 }
             ] as [String: Any]]
         ]
-        let sumToken = "cashuA" + base64URL(try! JSONSerialization.data(withJSONObject: sumJSON))
+        let sumToken = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: sumJSON))
         #expect(CashuTokenDecoder.decode(sumToken) == nil)
     }
 
@@ -318,6 +323,137 @@ struct CashuTokenDecoderTests {
         let token = "cashuB" + base64URL(Data(payload))
         let info = CashuTokenDecoder.decode(token)
         #expect(info?.amount == nil)
+    }
+
+    // MARK: - Ambiguous Numeric and CBOR Input
+
+    @Test func v3RequiresIntegerTypedAmounts() {
+        // Integral float/exponent spellings are deliberately refused too: their
+        // NSNumber representation cannot distinguish them from rounded fractions.
+        for amount in [
+            "true", "1.0", "1e0", "1e2", "1.5", "1.0000000000000001",
+            "2100000000000000.1", "2100000000000000.5", "2100000000000001",
+            "9223372036854775807", "9223372036854775808", "18446744073709551617"
+        ] {
+            let json = "{\"token\":[{\"proofs\":[{\"amount\":\(amount)}]}]}"
+            let token = "cashuA" + base64URL(Data(json.utf8))
+            #expect(CashuTokenDecoder.decode(token)?.amount == nil)
+            #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+        }
+    }
+
+    @Test func v3AcceptsIntegerAmountBoundaries() {
+        for amount in [1, 255, 256, 2_100_000_000_000_000] {
+            let token = makeV3Token(entries: [("https://mint.example.com", [amount])])
+            #expect(CashuTokenDecoder.decode(token)?.amount == amount)
+            #expect(CashuTokenDecoder.decode(token, strict: true)?.amount == amount)
+        }
+    }
+
+    @Test func v4RejectsTrailingBytes() {
+        let token = makeV4Token()
+        let encoded = String(token.dropFirst(6))
+        let padded = encoded + String(repeating: "=", count: (4 - encoded.count % 4) % 4)
+        let payload = Data(base64Encoded: padded.replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/"))!
+        for suffix in [[UInt8(0)], CBOREncode.map([])] {
+            let malformed = "cashuB" + base64URL(payload + Data(suffix))
+            #expect(CashuTokenDecoder.decode(malformed, strict: true) == nil)
+            #expect(CashuTokenDecoder.decode(malformed)?.amount == nil)
+        }
+    }
+
+    @Test func v4RejectsDuplicateKeysAtEveryDepth() {
+        let proof = CBOREncode.map([("a", CBOREncode.uint(1)), ("a", CBOREncode.uint(2))])
+        let group = CBOREncode.map([("p", CBOREncode.array([proof]))])
+        let duplicateProof = CBOREncode.map([("t", CBOREncode.array([group]))])
+        let validProof = CBOREncode.map([("a", CBOREncode.uint(1))])
+        let validGroup = CBOREncode.map([("p", CBOREncode.array([validProof]))])
+        let duplicateRoot = CBOREncode.map([
+            ("t", CBOREncode.array([validGroup])), ("t", CBOREncode.array([]))
+        ])
+        let duplicateGroup = CBOREncode.map([("t", CBOREncode.array([
+            CBOREncode.map([("p", CBOREncode.array([validProof])), ("p", CBOREncode.array([]))])
+        ]))])
+        for payload in [duplicateProof, duplicateRoot, duplicateGroup] {
+            let token = "cashuB" + base64URL(Data(payload))
+            #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+            #expect(CashuTokenDecoder.decode(token)?.amount == nil)
+        }
+    }
+
+    @Test func v4RejectsMalformedUTF8EvenInUnknownFields() {
+        let proof = CBOREncode.map([("a", CBOREncode.uint(1))])
+        let group = CBOREncode.map([("p", CBOREncode.array([proof]))])
+        let payload = CBOREncode.map([
+            ("t", CBOREncode.array([group])), ("x", [0x61, 0xFF])
+        ])
+        let token = "cashuB" + base64URL(Data(payload))
+        #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+    }
+
+    @Test func strictV3RejectsMalformedNeighboringProofs() {
+        let valid = "{\"amount\":7}"
+        for malformed in [
+            "{}", "{\"amount\":true}", "{\"amount\":\"1\"}", "{\"amount\":0}",
+            "{\"amount\":-1}", "{\"amount\":1.0}", "{\"amount\":1.0000000000000001}",
+            "{\"amount\":2100000000000001}"
+        ] {
+            for proofs in ["\(valid),\(malformed)", "\(malformed),\(valid)"] {
+                let json = "{\"token\":[{\"proofs\":[\(proofs)]}]}"
+                let token = "cashuA" + base64URL(Data(json.utf8))
+                #expect(CashuTokenDecoder.decode(token)?.amount == 7)
+                #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+            }
+        }
+    }
+
+    @Test func strictV3RejectsMalformedNeighboringEntries() {
+        let valid = "{\"proofs\":[{\"amount\":7}]}"
+        for malformed in ["{}", "{\"proofs\":[]}", "{\"proofs\":1}", "{\"proofs\":[1]}"] {
+            for entries in ["\(valid),\(malformed)", "\(malformed),\(valid)"] {
+                let token = "cashuA" + base64URL(Data("{\"token\":[\(entries)]}".utf8))
+                #expect(CashuTokenDecoder.decode(token)?.amount == 7)
+                #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+            }
+        }
+    }
+
+    @Test func strictV4RejectsMalformedNeighboringProofs() {
+        let valid = CBOREncode.map([("a", CBOREncode.uint(7))])
+        let malformedProofs = [
+            CBOREncode.map([]), CBOREncode.uint(1),
+            CBOREncode.map([("a", [0xF5])]), CBOREncode.map([("a", [0x20])]),
+            CBOREncode.map([("a", CBOREncode.text("1"))]),
+            CBOREncode.map([("a", CBOREncode.uint(0))])
+        ]
+        for malformed in malformedProofs {
+            for proofs in [[valid, malformed], [malformed, valid]] {
+                let group = CBOREncode.map([("p", CBOREncode.array(proofs))])
+                let payload = CBOREncode.map([("t", CBOREncode.array([group]))])
+                let token = "cashuB" + base64URL(Data(payload))
+                #expect(CashuTokenDecoder.decode(token)?.amount == 7)
+                #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+            }
+        }
+    }
+
+    @Test func strictV4RejectsMalformedNeighboringGroups() {
+        let proof = CBOREncode.map([("a", CBOREncode.uint(7))])
+        let valid = CBOREncode.map([("p", CBOREncode.array([proof]))])
+        let malformedGroups = [
+            CBOREncode.uint(1), CBOREncode.map([]),
+            CBOREncode.map([("p", CBOREncode.uint(1))]),
+            CBOREncode.map([("p", CBOREncode.array([]))])
+        ]
+        for malformed in malformedGroups {
+            for groups in [[valid, malformed], [malformed, valid]] {
+                let payload = CBOREncode.map([("t", CBOREncode.array(groups))])
+                let token = "cashuB" + base64URL(Data(payload))
+                #expect(CashuTokenDecoder.decode(token)?.amount == 7)
+                #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+            }
+        }
     }
 
     // MARK: - Detection Ranges (message scanning)

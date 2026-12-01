@@ -10,9 +10,8 @@ final class ChatPrivateConversationCoordinator {
     // relay-level event-ID dedup can't catch them; track inbound GeoDM
     // message IDs so each copy past the first costs one (already-deduped)
     // ack check and nothing else.
-    private var seenInboundGeoDMIDs: Set<String> = []
-    private var seenInboundGeoDMOrder: [String] = []
     private static let seenInboundGeoDMCap = 512
+    private var seenInboundGeoDMIDs = BoundedCache<String, Void>(capacity: seenInboundGeoDMCap)
 
     private struct PendingGeoDM {
         let messageID: String
@@ -47,18 +46,11 @@ final class ChatPrivateConversationCoordinator {
         inFlightGeoDMIDs.removeAll()
         sentNostrRouteExchanges.removeAll()
         seenInboundGeoDMIDs.removeAll()
-        seenInboundGeoDMOrder.removeAll()
     }
 
     /// Returns `false` if this GeoDM message ID was already handled.
     private func markInboundGeoDMSeen(_ messageId: String) -> Bool {
-        guard !seenInboundGeoDMIDs.contains(messageId) else { return false }
-        seenInboundGeoDMIDs.insert(messageId)
-        seenInboundGeoDMOrder.append(messageId)
-        if seenInboundGeoDMOrder.count > Self.seenInboundGeoDMCap {
-            seenInboundGeoDMIDs.remove(seenInboundGeoDMOrder.removeFirst())
-        }
-        return true
+        seenInboundGeoDMIDs.set(messageId, value: (), refreshOrder: false)
     }
 
     /// Account DMs can arrive under the authenticated peer's full Noise key
@@ -67,9 +59,17 @@ final class ChatPrivateConversationCoordinator {
     /// directly from the authenticated key, rather than guessed from a
     /// nickname or found by scanning unrelated chats.
     private func accountConversationAliases(for peerID: PeerID) -> [PeerID] {
-        guard peerID.noiseKey != nil else { return [peerID] }
-        let shortPeerID = peerID.toShort()
-        return shortPeerID == peerID ? [peerID] : [peerID, shortPeerID]
+        if peerID.noiseKey != nil {
+            let shortPeerID = peerID.toShort()
+            return shortPeerID == peerID ? [peerID] : [peerID, shortPeerID]
+        }
+        if peerID.isShort,
+           let noiseKey = context.noisePublicKey(for: peerID),
+           noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            let stablePeerID = PeerID(hexData: noiseKey)
+            return stablePeerID == peerID ? [peerID] : [peerID, stablePeerID]
+        }
+        return [peerID]
     }
 
     /// Keeps a connected account DM on its short routing ID and an offline DM
@@ -209,10 +209,11 @@ final class ChatPrivateConversationCoordinator {
         if isConnected || isReachable || (!context.usesConfirmedNostrPrivateSend && hasNostrPath && context.isNostrRelayConnected) {
             context.setPrivateDeliveryStatus(.sent, forMessageID: messageID, peerID: peerID)
         }
-        // If we are chatting live over BLE and both sides have exchanged a DM,
-        // silently share our signed Nostr route over Noise so subsequent DMs
-        // keep flowing over Nostr once we walk out of radio range.
-        if isConnected {
+        // If we are chatting live over BLE (direct or multi-hop) and route
+        // exchange is authorized (mutual DM or trusted contact), silently share
+        // our signed Nostr route over Noise so subsequent DMs keep flowing over
+        // Nostr once we walk out of radio range.
+        if isConnected || isReachable {
             maybeExchangeNostrRouteOverNoise(with: peerID)
         }
         // Otherwise the message stays "sending"; router callbacks move it to
@@ -424,7 +425,8 @@ final class ChatPrivateConversationCoordinator {
         senderPubkey: String,
         convKey: PeerID,
         messageTimestamp: Date,
-        isSelfCopy: Bool
+        isSelfCopy: Bool,
+        giftWrapID: String? = nil
     ) {
         if !isSelfCopy {
             if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
@@ -477,6 +479,8 @@ final class ChatPrivateConversationCoordinator {
         )
 
         context.appendPrivateMessage(message, to: conversationPeerID)
+        let pushCandidateIDs = [messageID, giftWrapID].compactMap { $0 }
+        PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
         let wasReadBefore = context.sentReadReceipts.contains(messageID)
@@ -485,7 +489,7 @@ final class ChatPrivateConversationCoordinator {
             context.markPrivateChatUnread(conversationPeerID)
         }
         if !isViewing && shouldMarkUnread {
-            let alreadyNotifiedByExtension = PushNotificationExtensionBridge.consumeDeliveredEventID(messageID)
+            let alreadyNotifiedByExtension = PushNotificationExtensionBridge.consumeDeliveredEventIDs(pushCandidateIDs)
             if !alreadyNotifiedByExtension {
                 let isCatchUp = Date().timeIntervalSince(messageTimestamp) > TransportConfig.notificationCatchUpThresholdSeconds
                 context.notifyPrivateMessage(
@@ -504,7 +508,8 @@ final class ChatPrivateConversationCoordinator {
         convKey: PeerID,
         id: NostrIdentity,
         messageTimestamp: Date,
-        isGeohashDM: Bool = false
+        isGeohashDM: Bool = false,
+        giftWrapID: String? = nil
     ) {
         guard let pm = PrivateMessagePacket.decode(from: payload.data) else { return }
         let messageId = pm.messageID
@@ -572,6 +577,8 @@ final class ChatPrivateConversationCoordinator {
         )
 
         context.appendPrivateMessage(message, to: conversationPeerID)
+        let pushCandidateIDs = [pm.messageID, giftWrapID].compactMap { $0 }
+        PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
         let wasReadBefore = context.sentReadReceipts.contains(messageId)
@@ -590,7 +597,7 @@ final class ChatPrivateConversationCoordinator {
                 matchingActor: { $0.senderPeerID != context.myPeerID && $0.sender != context.nickname },
                 in: context.privateMessages(for: conversationPeerID)
             )
-            if !isReactionOff && !PushNotificationExtensionBridge.consumeDeliveredEventID(pm.messageID) {
+            if !isReactionOff && !PushNotificationExtensionBridge.consumeDeliveredEventIDs(pushCandidateIDs) {
                 let isCatchUp = Date().timeIntervalSince(messageTimestamp) > TransportConfig.notificationCatchUpThresholdSeconds
                 context.notifyPrivateMessage(
                     from: senderName,
@@ -678,9 +685,9 @@ final class ChatPrivateConversationCoordinator {
 
     func handlePrivateMessage(_ message: BitchatMessage) {
         SecureLogger.debug("📥 handlePrivateMessage called for message from \(message.sender)", category: .session)
-        let senderPeerID = message.senderPeerID ?? context.getPeerIDForNickname(message.sender)
-
-        guard var peerID = senderPeerID else {
+        // Every inbound path stamps the sender ID. A nickname is self-chosen
+        // and not unique, so it never stands in for a missing ID.
+        guard var peerID = message.senderPeerID else {
             SecureLogger.warning("⚠️ Could not get peer ID for sender \(message.sender)", category: .session)
             return
         }
@@ -717,6 +724,7 @@ final class ChatPrivateConversationCoordinator {
         }
 
         addMessageToPrivateChatsIfNeeded(message, targetPeerID: peerID)
+        PushNotificationExtensionBridge.recordSeenEventIDs([message.id])
         let noiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
         mirrorToEphemeralIfNeeded(message, targetPeerID: peerID, key: noiseKey)
 
@@ -751,12 +759,24 @@ final class ChatPrivateConversationCoordinator {
             }
         }
 
-        // Once both sides have sent a 1:1 DM over BLE, exchange signed Nostr
-        // routing keys over the authenticated Noise session so future DMs work
-        // seamlessly over Nostr when out of Bluetooth range.
-        if context.isPeerConnected(peerID) {
+        // Once eligible (mutual 1:1 DM or trusted contact), exchange signed
+        // Nostr routing keys over the authenticated Noise session so future DMs
+        // work seamlessly over Nostr when out of Bluetooth range.
+        if context.isPeerConnected(peerID) || context.isPeerReachable(peerID) {
             maybeExchangeNostrRouteOverNoise(with: peerID)
         }
+    }
+
+    /// Attempts a signed Nostr route exchange over Noise when a BLE peer
+    /// authenticates or a private media message is sent.
+    func exchangeNostrRouteIfEligible(with peerID: PeerID) {
+        maybeExchangeNostrRouteOverNoise(with: peerID)
+    }
+
+    /// Clears the per-connection sent guard when a BLE peer disconnects so
+    /// the next BLE encounter can re-exchange if either side missed it.
+    func clearNostrRouteExchangeSent(for peerNoiseKey: Data) {
+        sentNostrRouteExchanges.remove(peerNoiseKey)
     }
 
     /// Processes a signed `NoisePayloadType.nostrRouteExchange` received over
@@ -802,9 +822,8 @@ final class ChatPrivateConversationCoordinator {
         )
         SecureLogger.info("🌐 Learned verified Nostr DM route over Noise for \(peerID.id.prefix(8))…", category: .session)
 
-        // Reciprocate only when mutual 1:1 DM consent exists (we've also sent
-        // a message in this thread).
-        if context.isPeerConnected(peerID) {
+        // Reciprocate when mutual 1:1 DM consent or explicit contact trust exists.
+        if context.isPeerConnected(peerID) || context.isPeerReachable(peerID) {
             maybeExchangeNostrRouteOverNoise(with: peerID)
         }
     }
@@ -814,8 +833,15 @@ final class ChatPrivateConversationCoordinator {
               let peerNoiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID),
               peerNoiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
               peerNoiseKey != context.myNoisePublicKey(),
-              !sentNostrRouteExchanges.contains(peerNoiseKey),
-              hasMutualDMConversation(with: peerID, peerNoiseKey: peerNoiseKey) else {
+              !sentNostrRouteExchanges.contains(peerNoiseKey) else {
+            return
+        }
+        let shortPeerID = peerID.toShort()
+        let stablePeerID = PeerID(hexData: peerNoiseKey)
+        guard !context.isPeerBlocked(peerID),
+              !context.isPeerBlocked(shortPeerID),
+              !context.isPeerBlocked(stablePeerID),
+              isEligibleForNostrRouteExchange(with: peerID, peerNoiseKey: peerNoiseKey) else {
             return
         }
         guard let myNostrIdentity = context.currentNostrIdentity() else { return }
@@ -834,6 +860,22 @@ final class ChatPrivateConversationCoordinator {
         }
         sentNostrRouteExchanges.insert(peerNoiseKey)
         context.sendNostrRouteExchangePayload(payload, to: peerID)
+    }
+
+    /// True when we may safely share our signed Nostr route with `peerID` over
+    /// Noise: either both sides have exchanged a 1:1 DM (mutual consent), or we
+    /// explicitly trust the contact (verified fingerprint or favorited).
+    private func isEligibleForNostrRouteExchange(with peerID: PeerID, peerNoiseKey: Data) -> Bool {
+        if hasMutualDMConversation(with: peerID, peerNoiseKey: peerNoiseKey) {
+            return true
+        }
+        if context.isVerifiedFingerprint(peerNoiseKey.sha256Fingerprint()) {
+            return true
+        }
+        if context.favoriteRelationship(forNoiseKey: peerNoiseKey)?.isFavorite == true {
+            return true
+        }
+        return false
     }
 
     /// True when both we and `peerID` have sent at least one non-system message
@@ -1185,7 +1227,7 @@ final class ChatPrivateConversationCoordinator {
     }
 
     func isMessageBlocked(_ message: BitchatMessage) -> Bool {
-        if let peerID = message.senderPeerID ?? context.getPeerIDForNickname(message.sender) {
+        if let peerID = message.senderPeerID {
             if context.isPeerBlocked(peerID) { return true }
             if peerID.isGeoChat || peerID.isGeoDM,
                let full = context.nostrKeyMapping[peerID]?.lowercased(),
