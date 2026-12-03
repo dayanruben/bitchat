@@ -30,7 +30,12 @@ enum ImageUtils {
         [kCGImageSourceShouldCache: false] as CFDictionary
     }
 
-    static func processImage(at url: URL, maxDimension: CGFloat = 448, outputDirectory: URL? = nil) throws -> URL {
+    static func processImage(
+        at url: URL,
+        maxDimension: CGFloat = 448,
+        outputDirectory: URL? = nil,
+        now: Date = Date()
+    ) throws -> URL {
         return try autoreleasepool {
             let source = try openValidatedImageSource(at: url)
             guard validateDimensions(
@@ -53,7 +58,7 @@ enum ImageUtils {
             guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
                 throw ImageUtilsError.invalidImage
             }
-            return try encodeAndWriteJPEG(from: cgImage, outputDirectory: outputDirectory)
+            return try encodeAndWriteJPEG(from: cgImage, outputDirectory: outputDirectory, now: now)
         }
     }
 
@@ -112,49 +117,111 @@ enum ImageUtils {
         return source
     }
 
+    /// Validates raw bitmap pixel dimensions against `maxSourceDimensionPixels` and
+    /// `maxSourceTotalPixels` and computes the oriented target pixel dimensions
+    /// bounded by `maxDimension` (preventing `@2x`/`@3x` point-size bypasses).
+    static func validatedTargetPixelSize(
+        pixelWidth: Int,
+        pixelHeight: Int,
+        swapsDimensionsForOrientation: Bool = false,
+        maxDimension: CGFloat = 448
+    ) throws -> (targetPixelSize: CGSize, needsDownscale: Bool) {
+        guard pixelWidth > 0,
+              pixelHeight > 0,
+              pixelWidth <= maxSourceDimensionPixels,
+              pixelHeight <= maxSourceDimensionPixels,
+              Int64(pixelWidth) * Int64(pixelHeight) <= Int64(maxSourceTotalPixels),
+              maxDimension > 0 else {
+            throw ImageUtilsError.invalidImage
+        }
+
+        let orientedWidth = CGFloat(swapsDimensionsForOrientation ? pixelHeight : pixelWidth)
+        let orientedHeight = CGFloat(swapsDimensionsForOrientation ? pixelWidth : pixelHeight)
+        let maxPixelSide = max(orientedWidth, orientedHeight)
+        let needsDownscale = maxPixelSide > maxDimension
+
+        if needsDownscale {
+            let factor = maxDimension / maxPixelSide
+            let target = CGSize(
+                width: max(1, (orientedWidth * factor).rounded()),
+                height: max(1, (orientedHeight * factor).rounded())
+            )
+            return (target, true)
+        }
+        return (CGSize(width: orientedWidth, height: orientedHeight), false)
+    }
+
     #if os(iOS)
-    static func processImage(_ image: UIImage, maxDimension: CGFloat = 448, outputDirectory: URL? = nil) throws -> URL {
+    static func processImage(
+        _ image: UIImage,
+        maxDimension: CGFloat = 448,
+        outputDirectory: URL? = nil,
+        now: Date = Date()
+    ) throws -> URL {
         return try autoreleasepool {
-            // Scale the image first
-            let scaled = scaledImage(image, maxDimension: maxDimension)
+            let scaled = try scaledImage(image, maxDimension: maxDimension)
 
             // Get CGImage from UIImage - this is the key to stripping metadata
             guard let cgImage = scaled.cgImage else {
                 throw ImageUtilsError.encodingFailed
             }
 
-            return try encodeAndWriteJPEG(from: cgImage, outputDirectory: outputDirectory)
+            return try encodeAndWriteJPEG(from: cgImage, outputDirectory: outputDirectory, now: now)
         }
     }
 
-    private static func scaledImage(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
-        let size = image.size
-        let maxSide = max(size.width, size.height)
-        let needsDownscale = maxSide > maxDimension
-        let needsOrientationNormalization = image.imageOrientation != .up
-        guard needsDownscale || needsOrientationNormalization else { return image }
-
-        let newSize: CGSize
-        if needsDownscale {
-            let scale = maxDimension / maxSide
-            newSize = CGSize(width: size.width * scale, height: size.height * scale)
-        } else {
-            newSize = size
+    private static func scaledImage(_ image: UIImage, maxDimension: CGFloat) throws -> UIImage {
+        let swapsDimensions: Bool
+        switch image.imageOrientation {
+        case .left, .leftMirrored, .right, .rightMirrored:
+            swapsDimensions = true
+        default:
+            swapsDimensions = false
         }
 
-        // Draw into a fresh renderer so EXIF orientation is baked into pixel
-        // data before taking `.cgImage` (which drops `imageOrientation`).
+        let rawPixelWidth: Int
+        let rawPixelHeight: Int
+        let hasDirectCGImage: Bool
+        if let cg = image.cgImage {
+            rawPixelWidth = cg.width
+            rawPixelHeight = cg.height
+            hasDirectCGImage = true
+        } else {
+            let effectiveScale = max(image.scale, 1.0)
+            let w = image.size.width * effectiveScale
+            let h = image.size.height * effectiveScale
+            guard w.isFinite, h.isFinite, w > 0, h > 0 else {
+                throw ImageUtilsError.invalidImage
+            }
+            rawPixelWidth = Int(ceil(w))
+            rawPixelHeight = Int(ceil(h))
+            hasDirectCGImage = false
+        }
+
+        let (targetPixelSize, needsDownscale) = try validatedTargetPixelSize(
+            pixelWidth: rawPixelWidth,
+            pixelHeight: rawPixelHeight,
+            swapsDimensionsForOrientation: hasDirectCGImage ? swapsDimensions : false,
+            maxDimension: maxDimension
+        )
+        let needsOrientationNormalization = image.imageOrientation != .up
+        guard needsDownscale || needsOrientationNormalization || !hasDirectCGImage else {
+            return image
+        }
+
+        // Draw into a 1.0-scale pixel renderer so both `@2x`/`@3x` pixel downscaling
+        // and EXIF orientation are baked directly into `.cgImage`.
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
+        let renderer = UIGraphicsImageRenderer(size: targetPixelSize, format: format)
         return renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: newSize))
+            image.draw(in: CGRect(origin: .zero, size: targetPixelSize))
         }
     }
     #endif
 
-    private static func encodeAndWriteJPEG(from cgImage: CGImage, outputDirectory: URL?) throws -> URL {
+    private static func encodeAndWriteJPEG(from cgImage: CGImage, outputDirectory: URL?, now: Date) throws -> URL {
         guard var jpegData = encodeJPEG(from: cgImage, quality: compressionQuality) else {
             throw ImageUtilsError.encodingFailed
         }
@@ -196,7 +263,7 @@ enum ImageUtils {
             }
         }
 
-        let outputURL = try makeOutputURL(outputDirectory: outputDirectory)
+        let outputURL = try makeOutputURL(outputDirectory: outputDirectory, now: now)
         #if os(iOS)
         try jpegData.write(to: outputURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         #else
@@ -227,8 +294,8 @@ enum ImageUtils {
         return data as Data
     }
 
-    private static func makeOutputURL(outputDirectory: URL? = nil) throws -> URL {
-        let fileName = "img_\(timestampString(from: Date()))_\(UUID().uuidString).jpg"
+    private static func makeOutputURL(outputDirectory: URL? = nil, now: Date = Date()) throws -> URL {
+        let fileName = OutgoingMediaFilename.imageFileName(date: now)
 
         let directory: URL
         if let outputDirectory {
@@ -239,23 +306,6 @@ enum ImageUtils {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: BLEIncomingFileStore.mediaProtectionAttributes)
         AppSupportFileStore.excludeFromBackup(directory)
         return directory.appendingPathComponent(fileName)
-    }
-
-    private static func timestampString(from date: Date) -> String {
-        let components = Calendar.current.dateComponents(
-            [.year, .month, .day, .hour, .minute, .second],
-            from: date
-        )
-        return String(
-            format: "%04d%02d%02d_%02d%02d%02d",
-            locale: Locale(identifier: "en_US_POSIX"),
-            components.year ?? 0,
-            components.month ?? 0,
-            components.day ?? 0,
-            components.hour ?? 0,
-            components.minute ?? 0,
-            components.second ?? 0
-        )
     }
 
     private static func applicationFilesDirectory() throws -> URL {

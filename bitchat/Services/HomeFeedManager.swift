@@ -39,10 +39,12 @@ struct HomeFeedDependencies {
         acquirePlaceManager: { LocationNotesPool.shared.acquire($0) },
         releasePlaceManager: { LocationNotesPool.shared.release($0) },
         subscribeDefaultRelays: { filter, id, handler, onEOSE in
+            // EOSE only ends the loading state and the subscription stays open.
             NostrRelayManager.shared.subscribe(
                 filter: filter,
                 id: id,
                 relayUrls: nil,
+                allowsEOSEGrace: true,
                 handler: handler,
                 onEOSE: onEOSE
             )
@@ -478,8 +480,8 @@ final class HomeFeedManager: ObservableObject {
             case "n":
                 if nick == nil { nick = tag[1].normalizedNickname.truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes).trimmedOrNilIfEmpty }
             case "expiration":
-                if expiresAt == nil, let secs = TimeInterval(tag[1]) {
-                    expiresAt = Date(timeIntervalSince1970: secs)
+                if expiresAt == nil {
+                    expiresAt = NostrProtocol.parseExpirationDate(from: tag[1])
                 }
             case "t":
                 let val = tag[1].lowercased()

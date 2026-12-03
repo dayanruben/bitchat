@@ -156,7 +156,7 @@ struct NotificationServiceProcessorTests {
         )
         #expect(visibleContent.title == "Alice")
         #expect(visibleContent.body == "Cashu ecash")
-        #expect(visibleContent.threadIdentifier.hasPrefix("private-"))
+        #expect(visibleContent.threadIdentifier == "dm-nostr_\(sender.publicKeyHex.lowercased().prefix(16))")
 
         // 3. Blocked sender is silenced
         let giftWrap3 = try NostrProtocol.createNIP17PrivateMessage(
@@ -245,8 +245,12 @@ struct NotificationServiceProcessorTests {
             pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
         ))
 
-        // 1b. Rolling-upgrade compatibility: legacy payload (no signatureV3 TLV) still verifies
-        let legacyState = GroupStatePayload(
+        // 1b. Security & rolling-upgrade boundary:
+        //     - Stripping `signatureV3` while keeping `memberRouting` (`nostrPubkeyHex != nil`)
+        //       MUST be rejected (prevents TLV 0x0C strip downgrade / Nostr routing hijack).
+        //     - True legacy payloads WITHOUT `memberRouting` (all `nostrPubkeyHex == nil`)
+        //       and no `signatureV3` still verify during rolling upgrades.
+        let downgradedWithRouting = GroupStatePayload(
             groupID: signed.groupID,
             name: signed.name,
             key: signed.key,
@@ -259,7 +263,33 @@ struct NotificationServiceProcessorTests {
             signature: signed.signature,
             signatureV3: nil
         )
-        #expect(legacyState.verifyAuthorizedSignature(
+        #expect(!downgradedWithRouting.verifyAuthorizedSignature(
+            authorizedAdmins: [creatorFP, coAdminFP],
+            pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
+        ))
+
+        let membersWithoutRouting = signed.members.map { member in
+            GroupMember(
+                fingerprint: member.fingerprint,
+                signingKey: member.signingKey,
+                nickname: member.nickname,
+                nostrPubkeyHex: nil
+            )
+        }
+        let legacyStateWithoutRouting = GroupStatePayload(
+            groupID: signed.groupID,
+            name: signed.name,
+            key: signed.key,
+            epoch: signed.epoch,
+            members: membersWithoutRouting,
+            creatorFingerprint: signed.creatorFingerprint,
+            adminFingerprints: signed.adminFingerprints,
+            signerFingerprint: signed.signerFingerprint,
+            crewModeEnabled: signed.crewModeEnabled,
+            signature: signed.signature,
+            signatureV3: nil
+        )
+        #expect(legacyStateWithoutRouting.verifyAuthorizedSignature(
             authorizedAdmins: [creatorFP, coAdminFP],
             pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
         ))
@@ -521,6 +551,94 @@ struct NotificationServiceProcessorTests {
         #expect(snapshot[1].password == initialEpoch)
         #expect(snapshot[2].username == "nostr")
         #expect(snapshot[2].password == rotatedEpoch)
+    }
+
+    @Test func torURLSessionRebuildCancelsInFlightDataTaskAndRotatesEpoch() async throws {
+        // Hold an active SOCKS5 tunnel open silently after CONNECT succeeds, then verify
+        // `TorURLSession.rebuild()` immediately cancels the in-flight request rather than
+        // letting it linger behind `finishTasksAndInvalidate()`.
+        let listenerParams = NWParameters.tcp
+        listenerParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: listenerParams)
+        let queue = DispatchQueue(label: "test.socks5.rebuild.cancel")
+        let boundPort = OSAllocatedUnfairLock<UInt16?>(initialState: nil)
+        let tunnelEstablished = OSAllocatedUnfairLock(initialState: false)
+        let heldConnections = OSAllocatedUnfairLock(initialState: [NWConnection]())
+
+        listener.stateUpdateHandler = { state in
+            if case .ready = state, let port = listener.port?.rawValue {
+                boundPort.withLock { $0 = port }
+            }
+        }
+        listener.newConnectionHandler = { conn in
+            heldConnections.withLock { $0.append(conn) }
+            conn.start(queue: queue)
+            conn.receive(minimumIncompleteLength: 3, maximumLength: 258) { data, _, _, _ in
+                guard let data, data.count >= 3, data[0] == 0x05 else { conn.cancel(); return }
+                conn.send(content: Data([0x05, 0x02]), completion: .contentProcessed { err in
+                    guard err == nil else { conn.cancel(); return }
+                    conn.receive(minimumIncompleteLength: 4, maximumLength: 515) { authData, _, _, _ in
+                        guard let authData, authData.count >= 4, authData[0] == 0x01 else { conn.cancel(); return }
+                        conn.send(content: Data([0x01, 0x00]), completion: .contentProcessed { err in
+                            guard err == nil else { conn.cancel(); return }
+                            conn.receive(minimumIncompleteLength: 7, maximumLength: 515) { _, _, _, _ in
+                                let reply = Data([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                conn.send(content: reply, completion: .contentProcessed { err in
+                                    guard err == nil else { conn.cancel(); return }
+                                    tunnelEstablished.withLock { $0 = true }
+                                    // Intentionally keep the socket open and silent.
+                                })
+                            }
+                        })
+                    }
+                })
+            }
+        }
+        listener.start(queue: queue)
+        defer {
+            listener.cancel()
+            heldConnections.withLock {
+                for conn in $0 { conn.cancel() }
+                $0.removeAll()
+            }
+        }
+
+        let portReady = await TestHelpers.waitUntil({
+            boundPort.withLock { $0 != nil }
+        }, timeout: TestConstants.settleTimeout)
+        try #require(portReady)
+        let port = try #require(boundPort.withLock { $0 })
+
+        let manager = TorURLSession(socksHost: "127.0.0.1", socksPort: Int(port))
+        manager.setProxyMode(useTor: true)
+        let initialEpoch = manager.currentEpochNonce
+        let session = manager.session(for: .blossom)
+
+        var req = URLRequest(url: try #require(URL(string: "https://example.invalid/")))
+        req.timeoutInterval = 120
+        let completionError = OSAllocatedUnfairLock<NSError?>(initialState: nil)
+        let didComplete = OSAllocatedUnfairLock(initialState: false)
+        let task = session.dataTask(with: req) { _, _, error in
+            completionError.withLock { $0 = error as NSError? }
+            didComplete.withLock { $0 = true }
+        }
+        task.resume()
+
+        let established = await TestHelpers.waitUntil({
+            tunnelEstablished.withLock { $0 }
+        }, timeout: TestConstants.settleTimeout)
+        try #require(established)
+
+        manager.rebuild()
+        #expect(manager.currentEpochNonce != initialEpoch)
+
+        let cancelledPromptly = await TestHelpers.waitUntil({
+            didComplete.withLock { $0 }
+        }, timeout: TestConstants.settleTimeout)
+        #expect(cancelledPromptly)
+        let nsError = try #require(completionError.withLock { $0 })
+        #expect(nsError.domain == NSURLErrorDomain)
+        #expect(nsError.code == NSURLErrorCancelled)
     }
 
     @Test func cashuBearerTokenDetectionHandlesMultipleOccurrencesAndSearchParity() {
@@ -860,7 +978,7 @@ struct NotificationServiceProcessorTests {
         )
         #expect(aliceContent.title == "Alice")
         #expect(aliceContent.body == "Secret ping")
-        #expect(aliceContent.threadIdentifier == "private-deadbeef01234567")
+        #expect(aliceContent.threadIdentifier == "dm-deadbeef01234567")
 
         // 2. Blocked & muted senders are silenced using sealed metadata.
         for silencedSender in [blocked, muted] {

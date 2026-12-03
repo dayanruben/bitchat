@@ -27,16 +27,9 @@ protocol NetworkActivationRelayControlling: AnyObject {
     func recoverFailedRelays()
 }
 
-extension NetworkActivationRelayControlling {
-    func resetForNetworkRecovery() {
-        connect()
-    }
-
-    func recoverFailedRelays() {}
-}
-
 protocol NetworkActivationProxyControlling: AnyObject {
     func setProxyMode(useTor: Bool)
+    func rebuild()
 }
 
 extension TorManager: NetworkActivationTorControlling {}
@@ -166,6 +159,7 @@ final class NetworkActivationService: ObservableObject {
     }
 
     func start() {
+        guard self !== Self.shared || !TestEnvironment.isRunningTests else { return }
         guard !started else { return }
         started = true
 
@@ -275,6 +269,7 @@ final class NetworkActivationService: ObservableObject {
         relayController.disconnect()
         torController.setAutoStartAllowed(false)
         proxyController.setProxyMode(useTor: true)
+        proxyController.rebuild()
         applyTorLifecycle(torDesired: false)
     }
 

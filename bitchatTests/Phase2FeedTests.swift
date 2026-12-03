@@ -72,6 +72,17 @@ struct Phase2ProtocolTests {
         #expect(event.isValidSignature())
         #expect(!event.tags.contains(where: { $0.first == "g" }))
     }
+
+    @Test
+    func parseExpirationDate_rejectsNonFiniteAndAcceptsValidEpochs() {
+        for invalid in ["nan", "NaN", "-nan", "nan(0x1)", "inf", "+inf", "infinity", "-inf", "-Infinity", "1e500", "-1e500", "", "soon"] {
+            #expect(NostrProtocol.parseExpirationDate(from: invalid) == nil)
+        }
+        #expect(NostrProtocol.parseExpirationDate(from: "1700003600") == Date(timeIntervalSince1970: 1_700_003_600))
+        #expect(NostrProtocol.parseExpirationDate(from: "1700003600.5") == Date(timeIntervalSince1970: 1_700_003_600.5))
+        #expect(NostrProtocol.parseExpirationDate(from: "0") == Date(timeIntervalSince1970: 0))
+        #expect(NostrProtocol.parseExpirationDate(from: "-60") == Date(timeIntervalSince1970: -60))
+    }
 }
 
 @MainActor
@@ -532,19 +543,12 @@ struct Phase2StoresAndHomeFeedTests {
             createdAt: now.addingTimeInterval(-60)
         )
         placeHandlers["9q8yy"]?(firstNote)
-        for _ in 0..<20 where feed.items.isEmpty {
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(feed.items.count == 1)
+        #expect(await TestHelpers.waitUntil({ feed.items.count == 1 }))
 
         // Disabling Location Notes releases every place manager and drops saved-place posts.
         notesEnabled = false
         NotificationCenter.default.post(name: LocationNotesSettings.didChangeNotification, object: nil)
-        for _ in 0..<20 where feed.manager(forGeohash: "9q8yy") != nil {
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
+        #expect(await TestHelpers.waitUntil({ feed.manager(forGeohash: "9q8yy") == nil }))
         #expect(releasedCount == 1)
         #expect(feed.manager(forGeohash: "9q8yy") == nil)
         #expect(feed.items.isEmpty)
@@ -557,10 +561,9 @@ struct Phase2StoresAndHomeFeedTests {
         // Re-enabling Location Notes while Home Feed stays mounted reacquires all requested places.
         notesEnabled = true
         NotificationCenter.default.post(name: LocationNotesSettings.didChangeNotification, object: nil)
-        for _ in 0..<20 where feed.manager(forGeohash: "9q8yy") == nil || feed.manager(forGeohash: "dr5ru") == nil {
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
+        #expect(await TestHelpers.waitUntil({
+            feed.manager(forGeohash: "9q8yy") != nil && feed.manager(forGeohash: "dr5ru") != nil
+        }))
         #expect(feed.manager(forGeohash: "9q8yy") != nil)
         #expect(feed.manager(forGeohash: "dr5ru") != nil)
 
@@ -572,11 +575,9 @@ struct Phase2StoresAndHomeFeedTests {
             createdAt: now
         )
         placeHandlers["dr5ru"]?(restoredNote)
-        for _ in 0..<20 where !feed.items.contains(where: { $0.id == restoredNote.id && $0.savedPlaceGeohash == "dr5ru" }) {
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(feed.items.contains(where: { $0.id == restoredNote.id && $0.savedPlaceGeohash == "dr5ru" }))
+        #expect(await TestHelpers.waitUntil({
+            feed.items.contains(where: { $0.id == restoredNote.id && $0.savedPlaceGeohash == "dr5ru" })
+        }))
 
         feed.deactivate()
     }

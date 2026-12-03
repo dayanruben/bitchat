@@ -160,7 +160,6 @@ final class AppRuntime {
     private var didHandleInitialNostrConnection = false
 
     #if os(iOS)
-    private var didHandleInitialActive = false
     private var didEnterBackground = false
     #endif
     private var foregroundTorReconnectTask: Task<Void, Never>?
@@ -175,6 +174,9 @@ final class AppRuntime {
     ) {
         if !TestEnvironment.isRunningTests {
             PrivacyModeSettings.migrateLegacyInstallIfNeeded()
+            if PrivacyModeSettings.currentMode() == .stealth {
+                NotificationService.shared.clearNearbyNotificationsForStealth()
+            }
             ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
         }
         let dependencies = dependencies ?? .live()
@@ -480,7 +482,6 @@ final class AppRuntime {
             dependencies.setTorAppForeground(true)
             chatViewModel.meshService.startServices()
             let wasInBackground = didEnterBackground
-            didHandleInitialActive = true
             didEnterBackground = false
             guard chatViewModel.networkActivationAllowed else { return }
 
@@ -501,6 +502,7 @@ final class AppRuntime {
                 dependencies.rebuildTorURLSession()
                 dependencies.resetAllNostrConnections()
             case .awaitTorAndReconnect:
+                dependencies.rebuildTorURLSession()
                 if !dependencies.torIsReady() {
                     dependencies.torEnsureRunningOnForeground()
                 }
@@ -514,7 +516,6 @@ final class AppRuntime {
                           self.dependencies.activationAllowed(),
                           self.dependencies.userTorEnabled() else { return }
                     self.foregroundTorReconnectTask = nil
-                    self.dependencies.rebuildTorURLSession()
                     self.dependencies.resetAllNostrConnections()
                 }
             }
@@ -531,6 +532,33 @@ final class AppRuntime {
 
         @unknown default:
             break
+        }
+    }
+    #elseif os(macOS)
+    func handleMacSystemWake() {
+        guard chatViewModel.networkActivationAllowed,
+              dependencies.activationAllowed() else { return }
+        foregroundTorReconnectTask?.cancel()
+        foregroundTorReconnectTask = nil
+        dependencies.disconnectNostrRelays()
+        if dependencies.userTorEnabled() && dependencies.torIsAutoStartAllowed() {
+            dependencies.rebuildTorURLSession()
+            dependencies.torGoDormantOnBackground()
+            dependencies.torEnsureRunningOnForeground()
+            foregroundTorReconnectTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let ready = await self.dependencies.torAwaitReady(TorManager.defaultBootstrapTimeout)
+                guard !Task.isCancelled,
+                      ready,
+                      self.chatViewModel.networkActivationAllowed,
+                      self.dependencies.activationAllowed(),
+                      self.dependencies.userTorEnabled() else { return }
+                self.foregroundTorReconnectTask = nil
+                self.dependencies.resetAllNostrConnections()
+            }
+        } else {
+            dependencies.rebuildTorURLSession()
+            dependencies.resetAllNostrConnections()
         }
     }
     #endif
@@ -575,7 +603,9 @@ final class AppRuntime {
                    currentIdentity.privateKey
                ) {
                 let senderHex = handoff.senderPubkeyHex.lowercased()
-                let targetPeerID = PeerID(str: handoff.peerID) ?? PeerID(nostr_: senderHex)
+                let targetPeerID = chatViewModel.accountDMConversationKey(
+                    for: senderHex, fallback: PeerID(str: handoff.peerID)
+                )
                 chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
                 chatViewModel.startPrivateChat(with: targetPeerID)
                 if let content = handoff.decryptedContent, !content.isEmpty {
@@ -816,35 +846,6 @@ private extension AppRuntime {
             .store(in: &cancellables)
         #endif
     }
-
-    #if os(macOS)
-    private func handleMacSystemWake() {
-        guard chatViewModel.networkActivationAllowed,
-              dependencies.activationAllowed() else { return }
-        foregroundTorReconnectTask?.cancel()
-        foregroundTorReconnectTask = nil
-        dependencies.disconnectNostrRelays()
-        if dependencies.userTorEnabled() && dependencies.torIsAutoStartAllowed() {
-            dependencies.torGoDormantOnBackground()
-            dependencies.torEnsureRunningOnForeground()
-            foregroundTorReconnectTask = Task { @MainActor [weak self] in
-                guard let self else { return }
-                let ready = await self.dependencies.torAwaitReady(TorManager.defaultBootstrapTimeout)
-                guard !Task.isCancelled,
-                      ready,
-                      self.chatViewModel.networkActivationAllowed,
-                      self.dependencies.activationAllowed(),
-                      self.dependencies.userTorEnabled() else { return }
-                self.foregroundTorReconnectTask = nil
-                self.dependencies.rebuildTorURLSession()
-                self.dependencies.resetAllNostrConnections()
-            }
-        } else {
-            dependencies.rebuildTorURLSession()
-            dependencies.resetAllNostrConnections()
-        }
-    }
-    #endif
 
     func checkForSharedContent() {
         _ = sharedContentImportModel.refresh(destination: currentSharedContentDestination)

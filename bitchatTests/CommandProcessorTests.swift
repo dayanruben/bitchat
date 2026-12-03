@@ -46,6 +46,20 @@ struct CommandProcessorTests {
     }
 
     @MainActor
+    @Test(arguments: ["/msg", "/m", "/msg ", "/msg @", "/msg  alice"])
+    func msgWithoutNicknameShowsUsage(command: String) {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let processor = CommandProcessor(contextProvider: nil, meshService: nil, identityManager: identityManager)
+        let result = processor.process(command)
+        switch result {
+        case .error(let message):
+            #expect(message == "usage: /msg @nickname [message]")
+        default:
+            Issue.record("Expected usage message for \(command)")
+        }
+    }
+
+    @MainActor
     @Test func msgStartsPrivateChatAndSendsMessage() async {
         let identityManager = MockIdentityManager(MockKeychain())
         let context = MockCommandContextProvider()
@@ -308,6 +322,139 @@ struct CommandProcessorTests {
         #expect(context.geohashBlockListChangeCount == 2)
     }
 
+    /// Place Feed, Home Feed and threads block a key that has no geohash
+    /// presence. `/block` lists it as `anon#` plus its last 4 hex digits, and
+    /// `/unblock` must accept that name.
+    @MainActor
+    @Test(arguments: ["anon#ab12", "@anon#ab12", "ANON#AB12"])
+    func unblockAcceptsTheAnonNameThatBlockListsForAFeedBlockedKey(target: String) async {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let context = MockCommandContextProvider()
+        let feedAuthor = String(repeating: "e", count: 60) + "ab12"
+        identityManager.setNostrBlocked(feedAuthor, isBlocked: true)
+        let processor = CommandProcessor(contextProvider: context, meshService: MockTransport(), identityManager: identityManager)
+
+        let listResult = await withSelectedChannel(.mesh, context: context) {
+            processor.process("/block")
+        }
+        switch listResult {
+        case .success(let message):
+            #expect(message == "blocked peers: none | geohash blocks: anon#ab12")
+        default:
+            Issue.record("Expected success result")
+        }
+
+        let unblockResult = await withSelectedChannel(.mesh, context: context) {
+            processor.process("/unblock \(target)")
+        }
+        let shownName = target.hasPrefix("@") ? String(target.dropFirst()) : target
+        switch unblockResult {
+        case .success(let message):
+            #expect(message == "unblocked \(shownName)")
+        default:
+            Issue.record("Expected success result")
+        }
+        #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: feedAuthor))
+        #expect(context.geohashBlockListChangeCount == 1)
+    }
+
+    /// Two blocked keys can share the last 4 hex digits. The name is then
+    /// ambiguous, so `/unblock` changes nothing.
+    @MainActor
+    @Test func unblockRefusesAnAnonNameThatTwoBlockedKeysShareAndOneThatMatchesNone() async {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let context = MockCommandContextProvider()
+        let first = String(repeating: "e", count: 60) + "ab12"
+        let second = String(repeating: "f", count: 60) + "ab12"
+        identityManager.setNostrBlocked(first, isBlocked: true)
+        identityManager.setNostrBlocked(second, isBlocked: true)
+        let processor = CommandProcessor(contextProvider: context, meshService: MockTransport(), identityManager: identityManager)
+
+        for name in ["anon#ab12", "anon#ffff"] {
+            let result = await withSelectedChannel(.mesh, context: context) {
+                processor.process("/unblock \(name)")
+            }
+            switch result {
+            case .error(let message):
+                #expect(message == "cannot unblock \(name): not found")
+            default:
+                Issue.record("Expected error result for \(name)")
+            }
+        }
+        #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: first))
+        #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: second))
+        #expect(context.geohashBlockListChangeCount == 0)
+    }
+
+    /// A mesh peer or a visible geohash participant can show the same
+    /// `anon#…` name as a feed-blocked key. `/unblock` must still reach the
+    /// key that `/block` listed, and leave the other peer as it was.
+    @MainActor
+    @Test(arguments: [true, false])
+    func unblockReachesTheListedKeyWhenAnUnblockedPeerSharesItsName(collidesOnMesh: Bool) async {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let context = MockCommandContextProvider()
+        let transport = MockTransport()
+        let feedAuthor = String(repeating: "e", count: 60) + "ab12"
+        identityManager.setNostrBlocked(feedAuthor, isBlocked: true)
+        let isOtherPeerBlocked = addPeerNamedAnonAB12(
+            onMesh: collidesOnMesh,
+            blocked: false,
+            context: context,
+            transport: transport,
+            identityManager: identityManager
+        )
+        let processor = CommandProcessor(contextProvider: context, meshService: transport, identityManager: identityManager)
+
+        let result = await withSelectedChannel(.mesh, context: context) {
+            processor.process("/unblock anon#ab12")
+        }
+        switch result {
+        case .success(let message):
+            #expect(message == "unblocked anon#ab12")
+        default:
+            Issue.record("Expected success result")
+        }
+        #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: feedAuthor))
+        #expect(!isOtherPeerBlocked())
+        #expect(context.geohashBlockListChangeCount == 1)
+    }
+
+    /// When the peer with the same name is blocked too, `/block` lists the
+    /// name twice. Each `/unblock` unblocks one of them, so two runs
+    /// unblock both.
+    @MainActor
+    @Test(arguments: [true, false])
+    func twoUnblocksReachBothBlockedPeersThatShareAnAnonName(collidesOnMesh: Bool) async {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let context = MockCommandContextProvider()
+        let transport = MockTransport()
+        let feedAuthor = String(repeating: "e", count: 60) + "ab12"
+        identityManager.setNostrBlocked(feedAuthor, isBlocked: true)
+        let isOtherPeerBlocked = addPeerNamedAnonAB12(
+            onMesh: collidesOnMesh,
+            blocked: true,
+            context: context,
+            transport: transport,
+            identityManager: identityManager
+        )
+        let processor = CommandProcessor(contextProvider: context, meshService: transport, identityManager: identityManager)
+
+        for run in 1...2 {
+            let result = await withSelectedChannel(.mesh, context: context) {
+                processor.process("/unblock anon#ab12")
+            }
+            switch result {
+            case .success(let message):
+                #expect(message?.hasPrefix("unblocked anon#ab12") == true, "run \(run): \(message ?? "nil")")
+            default:
+                Issue.record("Expected success result on run \(run)")
+            }
+        }
+        #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: feedAuthor))
+        #expect(!isOtherPeerBlocked())
+    }
+
     @MainActor
     @Test func removedFavoriteCommandsAreUnknownAndOmittedFromHelp() async {
         let identityManager = MockIdentityManager(MockKeychain())
@@ -361,22 +508,22 @@ struct CommandProcessorTests {
 
         context.nicknameToPeerID["oneSided"] = peerID
         transport.peerFingerprints[peerID] = fingerprint
-        defer {
-            FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
-        }
 
-        // The store is process-wide, and a panic test in another suite clears
-        // it. withSelectedChannel can yield, so add the favorite next to
-        // /block, with no await between them.
+        // withSelectedChannel acquires SharedStateTestGate.shared.withExclusiveAccess,
+        // keeping the favorite mutation and /block atomic with respect to parallel suites.
         _ = await withSelectedChannel(.mesh, context: context) {
+            defer {
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
             FavoritesPersistenceService.shared.addFavorite(
                 peerNoisePublicKey: noiseKey,
                 peerNostrPublicKey: nostrIdentity.npub,
                 peerNickname: "oneSided"
             )
-            return processor.process("/block oneSided")
+            let result = processor.process("/block oneSided")
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
+            return result
         }
-        #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
         #expect(identityManager.isBlocked(fingerprint: fingerprint))
         #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
 
@@ -572,24 +719,26 @@ struct CommandProcessorTests {
     }
 
     @MainActor
-    @Test func dropCommandEnforcesNotesToggleUsageAndLocationPermission() {
-        let context = MockCommandContextProvider()
-        let processor = makePayProcessor(context: context)
-        let prevEnabled = LocationNotesSettings.enabled
-        defer { LocationNotesSettings.enabled = prevEnabled }
+    @Test func dropCommandEnforcesNotesToggleUsageAndLocationPermission() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let context = MockCommandContextProvider()
+            let processor = makePayProcessor(context: context)
+            let prevEnabled = LocationNotesSettings.enabled
+            defer { LocationNotesSettings.enabled = prevEnabled }
 
-        LocationNotesSettings.enabled = false
-        if case .error = processor.process("/drop hello") {
-            // Expected notes-off error
-        } else {
-            Issue.record("Expected error when location notes disabled")
-        }
+            LocationNotesSettings.enabled = false
+            if case .error = processor.process("/drop hello") {
+                // Expected notes-off error
+            } else {
+                Issue.record("Expected error when location notes disabled")
+            }
 
-        LocationNotesSettings.enabled = true
-        if case .error = processor.process("/drop   ") {
-            // Expected usage error
-        } else {
-            Issue.record("Expected usage error for empty /drop")
+            LocationNotesSettings.enabled = true
+            if case .error = processor.process("/drop   ") {
+                // Expected usage error
+            } else {
+                Issue.record("Expected usage error for empty /drop")
+            }
         }
     }
 
@@ -660,18 +809,20 @@ struct CommandProcessorTests {
     private func withSelectedChannel<T>(
         _ channel: ChannelID,
         context: MockCommandContextProvider? = nil,
-        perform work: @escaping () throws -> T
+        perform work: @MainActor () throws -> T
     ) async rethrows -> T {
-        let originalChannel = LocationChannelManager.shared.selectedChannel
-        let originalContextChannel = context?.activeChannel
-        await setSelectedChannel(channel, context: context)
-        do {
-            let result = try work()
-            await setSelectedChannel(originalChannel, context: context, explicitChannel: originalContextChannel)
-            return result
-        } catch {
-            await setSelectedChannel(originalChannel, context: context, explicitChannel: originalContextChannel)
-            throw error
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let originalChannel = LocationChannelManager.shared.selectedChannel
+            let originalContextChannel = context?.activeChannel
+            await setSelectedChannel(channel, context: context)
+            do {
+                let result = try work()
+                await setSelectedChannel(originalChannel, context: context, explicitChannel: originalContextChannel)
+                return result
+            } catch {
+                await setSelectedChannel(originalChannel, context: context, explicitChannel: originalContextChannel)
+                throw error
+            }
         }
     }
 
@@ -683,13 +834,7 @@ struct CommandProcessorTests {
     ) async {
         context?.activeChannel = explicitChannel ?? channel
         LocationChannelManager.shared.select(channel)
-        for _ in 0..<40 {
-            if LocationChannelManager.shared.selectedChannel == channel {
-                return
-            }
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
+        _ = await TestHelpers.waitUntil({ LocationChannelManager.shared.selectedChannel == channel })
     }
 
     private func makeMessage(sender: String, content: String) -> BitchatMessage {
@@ -699,6 +844,31 @@ struct CommandProcessorTests {
             timestamp: Date(timeIntervalSince1970: 1_700_000_000),
             isRelay: false
         )
+    }
+
+    /// Gives a mesh peer, or an anonymous geohash participant whose key also
+    /// ends in `ab12`, the name `anon#ab12`. `/block` lists a feed-blocked
+    /// key that ends in `ab12` under the same name. Returns a check for
+    /// whether that peer is blocked.
+    @MainActor
+    private func addPeerNamedAnonAB12(
+        onMesh: Bool,
+        blocked: Bool,
+        context: MockCommandContextProvider,
+        transport: MockTransport,
+        identityManager: MockIdentityManager
+    ) -> () -> Bool {
+        if onMesh {
+            let peerID = PeerID(str: "abcd1234abcd1234")
+            context.nicknameToPeerID["anon#ab12"] = peerID
+            transport.peerFingerprints[peerID] = "fp-anon"
+            identityManager.setBlocked("fp-anon", isBlocked: blocked)
+            return { identityManager.isBlocked(fingerprint: "fp-anon") }
+        }
+        let participant = String(repeating: "d", count: 60) + "ab12"
+        context.displayNameToNostrPubkey["anon#ab12"] = participant
+        identityManager.setNostrBlocked(participant, isBlocked: blocked)
+        return { identityManager.isNostrBlocked(pubkeyHexLowercased: participant) }
     }
 }
 
