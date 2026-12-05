@@ -254,13 +254,11 @@ struct ContentView: View {
                 }
                 #endif
                 appChromeModel.setPanicPreparation({ [weak voiceRecordingVM, weak draftModel] in
-                    SystemPTTChannelManager.shared.leaveCurrentChannel()
-                    voiceRecordingVM?.panicWipe()
-                    isImagePreviewPresented = false
-                    // Drop in-memory composer text before ChatViewModel resets
-                    // persisted drafts — otherwise the next inactive/background
-                    // transition would write the pre-wipe draft back.
-                    draftModel?.resetForPanic()
+                    Self.prepareForPanic(
+                        voiceRecordingVM: voiceRecordingVM,
+                        draftModel: draftModel,
+                        clearImagePreview: { isImagePreviewPresented = false }
+                    )
                 }, id: draftModel.id)
                 #if os(macOS)
                 DispatchQueue.main.async {
@@ -470,7 +468,7 @@ struct ContentView: View {
                 WalkieTalkieSheetView(voiceRecordingVM: voiceRecordingVM)
                     .installAppEnvironment(models)
                     #if os(iOS)
-                    .presentationDetents([.medium, .large])
+                    .presentationDetents(WalkieTalkieSheetView.iOSPresentationDetents)
                     .presentationDragIndicator(.visible)
                     #endif
             }
@@ -1210,5 +1208,23 @@ struct ContentView: View {
         DispatchQueue.main.async {
             uiModel.sendMessage(trimmed)
         }
+    }
+
+    @MainActor
+    static func prepareForPanic(
+        voiceRecordingVM: VoiceRecordingViewModel?,
+        draftModel: ComposerDraftModel?,
+        leaveSystemPTTChannel: () -> Void = { SystemPTTChannelManager.shared.leaveCurrentChannel() },
+        clearImagePreview: () -> Void = {}
+    ) {
+        // Abort active/finalizing PTT capture synchronously before
+        // leaveCurrentChannel() can invoke onSystemTransmitEnded -> finish().
+        voiceRecordingVM?.panicWipe()
+        leaveSystemPTTChannel()
+        clearImagePreview()
+        // Drop in-memory composer text before ChatViewModel resets
+        // persisted drafts — otherwise the next inactive/background
+        // transition would write the pre-wipe draft back.
+        draftModel?.resetForPanic()
     }
 }

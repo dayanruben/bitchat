@@ -55,6 +55,10 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// Returns `false` when one was already recorded — the caller must skip sending.
     @discardableResult
     func markReadReceiptSent(_ messageID: String) -> Bool
+    /// Records the read of `messageID` as handled without a READ (receipts off).
+    /// Returns `false` when the read was already recorded.
+    @discardableResult
+    func markReadReceiptWithheld(_ messageID: String) -> Bool
     /// Records that a GeoDM delivery ACK is being sent for `messageID`.
     /// Returns `false` when one was already recorded — the caller must skip sending.
     @discardableResult
@@ -147,9 +151,13 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool
     /// Catch-up aware private-message notification (coalesces older reconnect/courier arrivals).
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool)
+    /// Absorbs a finalized remote voice-note descriptor into an already-streamed
+    /// live voice bubble for the same burst, avoiding duplicate rows.
+    func absorbFinalizedPrivateVoiceNote(_ message: BitchatMessage) -> Bool
 }
 
 extension ChatPrivateConversationContext {
+    func absorbFinalizedPrivateVoiceNote(_ message: BitchatMessage) -> Bool { false }
     func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? { nil }
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool { false }
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
@@ -186,7 +194,8 @@ extension ChatPrivateConversationContext {
 extension ChatViewModel: ChatPrivateConversationContext {
     // `privateChats` and `notifyUIChanged()` are shared requirements with
     // `ChatDeliveryContext`; the single-writer intent ops (`markReadReceiptSent`,
-    // `markGeoDeliveryAckSent`, `handOffSelectedPrivateChat`) live next to their
+    // `markReadReceiptWithheld`, `markGeoDeliveryAckSent`,
+    // `handOffSelectedPrivateChat`) live next to their
     // backing state in `ChatViewModel`. The remaining state members are
     // satisfied by existing `ChatViewModel` properties and methods.
 
@@ -240,6 +249,10 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHexLowercased)
+    }
+
+    func absorbFinalizedPrivateVoiceNote(_ message: BitchatMessage) -> Bool {
+        liveVoiceCoordinator.absorbFinalizedVoiceNote(message)
     }
 
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity {

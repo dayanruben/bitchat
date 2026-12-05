@@ -132,9 +132,14 @@ final class NostrRelayManager: ObservableObject {
 
     let dependencies: NostrRelayManagerDependencies
     var allowDefaultRelays: Bool = false
+    private let defaultRelayPolicySubject = PassthroughSubject<Bool, Never>()
+    var defaultRelayPolicyPublisher: AnyPublisher<Bool, Never> {
+        defaultRelayPolicySubject.eraseToAnyPublisher()
+    }
     var hasMutualFavorites: Bool = false
     var hasLocationPermission: Bool = false
     var hasNostrGroups: Bool = false
+    var hasFollowedAuthors: Bool = false
     var connections: [RelayPoolKey: NostrRelayConnectionProtocol] = [:]
     var subscriptions: [RelayPoolKey: Set<String>] = [:] // pool key -> active subscription IDs
     struct PendingSubscription {
@@ -235,6 +240,19 @@ final class NostrRelayManager: ObservableObject {
     var connectTimeoutTasks: [RelayPoolKey: Task<Void, Never>] = [:]
     /// Initial handshake + ping deadline before treating a connect attempt as timed out.
     var connectPingTimeoutSeconds: TimeInterval = NostrRelayManager.defaultConnectPingTimeoutSeconds
+    /// Tracks standing `.nostrDM` pools that failed in the current Tor circuit
+    /// wave so we rotate the `.nostrDM` circuit once all attempts in a wave fail.
+    var dmTorFailedPoolsInCurrentWave = Set<RelayPoolKey>()
+    /// Consecutive full `.nostrDM` relay failure waves over Tor while no DM
+    /// relay is connected; reaching the threshold triggers an Arti restart to
+    /// recover silently blackholed guard connections.
+    var dmTorFailedWaveCount: Int = 0
+    /// Rate-limits automatic Arti restarts triggered by consecutive all-DM-relay
+    /// failures while Tor still reports ready.
+    var lastStalledTorRestartAt: Date? = nil
+    /// Rate-limits immediate reconnect kicks triggered by outbound DM sends
+    /// while no DM relay is connected or connecting.
+    var lastSendTriggeredRecoveryAt: Date? = nil
 
     let inboundRouter = InboundFrameRouter()
     private let activeGeoContextsLock = OSAllocatedUnfairLock(initialState: Set<TorURLSession.IsolationContext>())
@@ -250,6 +268,7 @@ final class NostrRelayManager: ObservableObject {
         hasMutualFavorites = dependencies.hasMutualFavorites()
         hasLocationPermission = dependencies.hasLocationPermission()
         hasNostrGroups = dependencies.hasNostrGroups()
+        hasFollowedAuthors = dependencies.hasFollowedAuthors()
         reloadDefaultRelays()
         applyDefaultRelayPolicy(force: true)
         self.encoder.outputFormatting = .sortedKeys
@@ -286,6 +305,15 @@ final class NostrRelayManager: ObservableObject {
                 guard let self = self else { return }
                 if hasGroups == self.hasNostrGroups { return }
                 self.hasNostrGroups = hasGroups
+                self.applyDefaultRelayPolicy()
+            }
+            .store(in: &cancellables)
+        dependencies.hasFollowedAuthorsPublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] hasFollowed in
+                guard let self = self else { return }
+                if hasFollowed == self.hasFollowedAuthors { return }
+                self.hasFollowedAuthors = hasFollowed
                 self.applyDefaultRelayPolicy()
             }
             .store(in: &cancellables)
@@ -536,6 +564,8 @@ final class NostrRelayManager: ObservableObject {
     /// Reconnects after an offline → online transition or gate reopening.
     func resetForNetworkRecovery() {
         guard dependencies.activationAllowed() else { return }
+        dmTorFailedPoolsInCurrentWave.removeAll()
+        dmTorFailedWaveCount = 0
         for index in relayStates.indices {
             relayStates[index].reconnectAttempts = 0
             relayStates[index].nextReconnectTime = nil
@@ -638,6 +668,8 @@ final class NostrRelayManager: ObservableObject {
         pendingTorConnectionKeys.removeAll()
         awaitingTorForConnections = false
         torReadyWaitAttempts = 0
+        dmTorFailedPoolsInCurrentWave.removeAll()
+        dmTorFailedWaveCount = 0
         syncActiveGeohashContexts()
         for context in activeContexts where context.isDynamicGeohash {
             dependencies.evictSessionForContext?(context)
@@ -700,6 +732,10 @@ final class NostrRelayManager: ObservableObject {
         pendingTorConnectionKeys.removeAll()
         awaitingTorForConnections = false
         torReadyWaitAttempts = 0
+        dmTorFailedPoolsInCurrentWave.removeAll()
+        dmTorFailedWaveCount = 0
+        lastStalledTorRestartAt = nil
+        lastSendTriggeredRecoveryAt = nil
         inboundRouter.resetInboundTracking(clearReceivedCounts: true)
         inboundEventLogCount = 0
         geohashByDerivedPubkeyHex.removeAll()
@@ -825,14 +861,21 @@ final class NostrRelayManager: ObservableObject {
             completion(false)
             return
         }
-        guard !(shouldUseTor && dependencies.torEnforced() && !dependencies.torIsReady()) else {
+        let context = resolveIsolationContext(explicit: isolationContext, forEvent: event)
+        let requestedRelays = relayUrls ?? defaultRelays
+        let targetRelays = allowedRelayList(from: requestedRelays)
+
+        if shouldUseTor && dependencies.torEnforced() && !dependencies.torIsReady() {
+            // Kick dormant/unstarted Tor and arm pending DM connections so a
+            // user sending while queued always wakes the Tor/relay pipeline.
+            if context == .nostrDM, !targetRelays.isEmpty {
+                dependencies.ensureTorRunning?()
+                ensureConnections(to: targetRelays, isolationContext: context)
+            }
             completion(false)
             return
         }
 
-        let context = resolveIsolationContext(explicit: isolationContext, forEvent: event)
-        let requestedRelays = relayUrls ?? defaultRelays
-        let targetRelays = allowedRelayList(from: requestedRelays)
         let targetPools = targetRelays.map { RelayPoolKey(url: $0, context: context) }
         let connectedTargets = targetPools.compactMap { poolKey -> (RelayPoolKey, NostrRelayConnectionProtocol)? in
             guard let connection = connectedConnection(for: poolKey) else { return nil }
@@ -847,6 +890,27 @@ final class NostrRelayManager: ObservableObject {
         // the isolated socket hasn't completed its initial PING yet.
         if connectedTargets.isEmpty {
             guard context != .nostrDM, isDMRelayConnected, !eligiblePoolSet.isEmpty else {
+                // If an outbound DM finds zero connected AND zero in-flight DM
+                // relays (e.g. all standing relays backed off or hit permanent
+                // DNS/attempt limits during a transient outage), kick immediate
+                // recovery (rate-limited) instead of silently staying dead.
+                if context == .nostrDM,
+                   !targetRelays.isEmpty,
+                   !connections.keys.contains(where: { $0.context == .nostrDM }) {
+                    let now = dependencies.now()
+                    let canKick = lastSendTriggeredRecoveryAt.map {
+                        now.timeIntervalSince($0) >= Self.sendTriggeredRecoveryCooldownSeconds
+                    } ?? true
+                    if canKick {
+                        lastSendTriggeredRecoveryAt = now
+                        if shouldUseTor {
+                            dmTorFailedPoolsInCurrentWave.removeAll()
+                            dependencies.rotateSessionForContext?(.nostrDM)
+                        }
+                        recoverFailedRelays()
+                        ensureConnections(to: targetRelays, isolationContext: .nostrDM)
+                    }
+                }
                 completion(false)
                 return
             }
@@ -1235,7 +1299,13 @@ final class NostrRelayManager: ObservableObject {
                 } else if shouldWaitForTorBeforeConnecting {
                     parkEOSECallbackUntilTorReady(id: id, allowsEOSEGrace: allowsEOSEGrace, callback: onEOSE)
                 } else {
-                    startEOSETracking(id: id, relayURLs: targetSet, allowsEOSEGrace: allowsEOSEGrace, callback: onEOSE)
+                    startEOSETracking(
+                        id: id,
+                        relayURLs: targetSet,
+                        allowsEOSEGrace: allowsEOSEGrace,
+                        keepsTargetsUntilFirstSend: false,
+                        callback: onEOSE
+                    )
                 }
             }
             SecureLogger.debug("📋 Queued subscription id=\(id) context=\(resolvedContext.rawValue) for \(urls.count) relay(s)", category: .nostr)
@@ -1253,8 +1323,13 @@ final class NostrRelayManager: ObservableObject {
     }
 
     func applyDefaultRelayPolicy(force: Bool = false) {
-        let shouldAllow = hasMutualFavorites || hasLocationPermission || dependencies.isInLocationChannel() || hasNostrGroups
-        if !force && shouldAllow == allowDefaultRelays { return }
+        let shouldAllow = hasMutualFavorites
+            || hasLocationPermission
+            || dependencies.isInLocationChannel()
+            || hasNostrGroups
+            || hasFollowedAuthors
+        let wasAllowed = allowDefaultRelays
+        if !force && shouldAllow == wasAllowed { return }
         allowDefaultRelays = shouldAllow
         if shouldAllow {
             for url in defaultRelays {
@@ -1266,6 +1341,9 @@ final class NostrRelayManager: ObservableObject {
             }
         } else {
             dropRelays(defaultRelaySet, pruneSubscriptionIntent: false)
+        }
+        if shouldAllow != wasAllowed {
+            defaultRelayPolicySubject.send(shouldAllow)
         }
     }
 

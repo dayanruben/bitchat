@@ -140,6 +140,97 @@ struct PeerListModelTests {
         #expect(renamed)
     }
 
+    /// A mesh row's Nostr route also comes from verified group bindings, so a
+    /// group change must rebuild the mesh rows too.
+    @Test func groupBindingRefreshesOfflineMeshRow() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let transport = MockTransport()
+            let keychain = MockKeychain()
+            let (storage, locationManager) = makeIsolatedStorageAndLocationManager()
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                identityManager: SecureIdentityStateManager(keychain),
+                transport: transport,
+                locationManager: locationManager,
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let signingKey = TestHelpers.generateRandomData(length: 32)
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let peerID = PeerID(str: String(fingerprint.prefix(16)))
+            viewModel.identityManager.upsertCryptographicIdentity(
+                fingerprint: fingerprint,
+                noisePublicKey: noiseKey,
+                signingPublicKey: signingKey,
+                claimedNickname: "bob"
+            )
+            let member = GroupMember(fingerprint: fingerprint, signingKey: signingKey, nickname: "bob")
+            let group = try #require(viewModel.groupStore.createGroup(named: "crew", creator: member))
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: locationManager),
+                favoritesProvider: { [:] }
+            )
+            transport.updatePeerSnapshots([TransportPeerSnapshot(
+                peerID: peerID,
+                nickname: "bob",
+                isConnected: true,
+                noisePublicKey: noiseKey,
+                lastSeen: Date()
+            )])
+            let listed = await TestHelpers.waitUntil({
+                model.meshRows.contains { $0.peerID == peerID }
+            }, timeout: TestConstants.settleTimeout)
+            try #require(listed)
+            let before = try #require(model.meshRows.first { $0.peerID == peerID })
+            #expect(!before.isNostrAvailable)
+
+            let nostr = try NostrIdentity.generate()
+            #expect(viewModel.groupStore.recordVerifiedMemberNostrPubkey(
+                groupID: group.groupID,
+                memberFingerprint: fingerprint,
+                signingKey: signingKey,
+                nostrPubkeyHex: nostr.publicKeyHex
+            ))
+            await drainMainQueue()
+
+            let after = try #require(model.meshRows.first { $0.peerID == peerID })
+            #expect(after.isNostrAvailable)
+        }
+    }
+
+    /// Places rows show counts for geohashes other than the active one, so a
+    /// join there must invalidate `participantCount(for:)` too.
+    @Test func sampledGeohashJoinInvalidatesParticipantCount() async {
+        let viewModel = makeViewModel()
+        let model = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+        )
+        await drainMainQueue()
+
+        let invalidations = ObservationCounter()
+        withObservationTracking {
+            _ = model.participantCount(for: "u4pru")
+        } onChange: {
+            invalidations.increment()
+        }
+
+        let joined = viewModel.participantTracker.recordParticipant(
+            pubkeyHex: String(repeating: "ab", count: 32),
+            geohash: "u4pru"
+        )
+        await drainMainQueue()
+
+        #expect(joined)
+        #expect(model.participantCount(for: "u4pru") == 1)
+        #expect(invalidations.value == 1)
+    }
+
     @Test func inboxPreviewsFormatMediaAndReactionsCleanly() async throws {
         let viewModel = makeViewModel()
         let model = PeerListModel(
@@ -417,6 +508,113 @@ struct PeerListModelTests {
             model.toggleUnread(for: routeRow)
             model.deleteInboxChat(routeRow)
             #expect(viewModel.conversations.conversationsByID[.directPeer(routePeerID)] == nil)
+            #expect(viewModel.nostrPeerRouteStore.route(forFingerprint: routeFP) == nil)
+            #expect(!model.inboxRows.contains(where: { $0.pinKey == routeFP }))
+            #expect(!model.groupInviteCandidates().contains(where: { $0.fingerprint == routeFP }))
+        }
+    }
+
+    /// The contact sheet mutes through `ChatViewModel`, not through this
+    /// model, so the inbox row has to follow `InboxMutedChats` by itself.
+    @Test func contactSheetMuteUpdatesInboxRow() async {
+        await SharedStateTestGate.shared.withSharedAccess {
+            let transport = MockTransport()
+            let viewModel = makeViewModel(transport: transport)
+            let peerID = PeerID(str: "00000000000000b1")
+            let fingerprint = TestHelpers.generateRandomData(length: 32).sha256Fingerprint()
+            transport.peerFingerprints[peerID] = fingerprint
+            defer { InboxMutedChats.unmute(fingerprint) }
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "mute-sheet-1",
+                    sender: "Carol",
+                    content: "hi",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peerID
+                ),
+                to: .directPeer(peerID)
+            )
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+            )
+            let hasRow = await TestHelpers.waitUntil({
+                model.inboxRows.first(where: { $0.peerID == peerID })?.pinKey == fingerprint
+            }, timeout: TestConstants.settleTimeout)
+            #expect(hasRow)
+            // Let refreshes queued by the setup run first, so only the mute
+            // itself can update the row below.
+            await drainMainQueue()
+
+            viewModel.toggleConversationMute(for: peerID)
+            await drainMainQueue()
+
+            #expect(model.inboxRows.first(where: { $0.peerID == peerID })?.isMuted == true)
+        }
+    }
+
+    /// A chat from an absent sender is keyed by the 64-hex Noise key, and
+    /// `getFingerprint` returns nil for it. The row and the contact sheet
+    /// must still agree on mute, and a mute set on the row must still hold
+    /// when the contact is back on the mesh under its short ID.
+    @Test func noiseKeyChatMuteAgreesAcrossInboxAndContactSheet() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let transport = MockTransport()
+            let viewModel = makeViewModel(transport: transport)
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let peerID = PeerID(hexData: noiseKey)
+            let fingerprint = noiseKey.sha256Fingerprint()
+            defer {
+                InboxMutedChats.unmute(peerID.id)
+                InboxMutedChats.unmute(fingerprint)
+            }
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "mute-noise-key-1",
+                    sender: "Dave",
+                    content: "courier hello",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peerID
+                ),
+                to: .directPeer(peerID)
+            )
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+            )
+            let hasRow = await TestHelpers.waitUntil({
+                model.inboxRows.contains(where: { $0.peerID == peerID })
+            }, timeout: TestConstants.settleTimeout)
+            #expect(hasRow)
+            #expect(viewModel.getFingerprint(for: peerID) == nil)
+
+            // Muted from the contact sheet: the row shows it.
+            viewModel.toggleConversationMute(for: peerID)
+            model.refreshNow()
+            let sheetMutedRow = try #require(model.inboxRows.first(where: { $0.peerID == peerID }))
+            #expect(sheetMutedRow.isMuted)
+            model.toggleMute(for: sheetMutedRow)
+            #expect(!viewModel.isConversationMuted(for: peerID))
+
+            // Muted from the row: it holds under the short mesh ID, and an
+            // unmute there leaves no key that mutes the 64-hex chat again.
+            model.refreshNow()
+            let unmutedRow = try #require(model.inboxRows.first(where: { $0.peerID == peerID }))
+            #expect(!unmutedRow.isMuted)
+            model.toggleMute(for: unmutedRow)
+            #expect(!InboxMutedChats.isMuted(peerID.id))
+            let shortID = peerID.toShort()
+            transport.peerFingerprints[shortID] = fingerprint
+            #expect(viewModel.isConversationMuted(for: shortID))
+            viewModel.toggleConversationMute(for: shortID)
+            #expect(!viewModel.isConversationMuted(for: shortID))
+            #expect(!viewModel.isConversationMuted(for: peerID))
         }
     }
 

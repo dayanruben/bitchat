@@ -222,7 +222,9 @@ final class PeerListModel {
             InboxMutedChats.unmute(row.peerID.id)
             InboxMutedChats.unmute(chatViewModel.canonicalMuteKey(for: row.peerID))
         } else {
-            InboxMutedChats.toggle(row.pinKey)
+            // Store only the contact sheet's key: it still holds when a 64-hex
+            // chat moves to the short mesh ID, and no raw alias is left behind.
+            InboxMutedChats.toggle(chatViewModel.canonicalMuteKey(for: row.peerID))
         }
         refresh(sections: .inbox)
     }
@@ -410,10 +412,11 @@ final class PeerListModel {
             }
             .store(in: &cancellables)
 
+        // Mesh rows too: verified group bindings give a peer a Nostr route.
         chatViewModel.groupStore.$groups
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh([.groups, .inbox])
+                self?.setNeedsRefresh([.mesh, .groups, .inbox])
             }
             .store(in: &cancellables)
 
@@ -476,6 +479,15 @@ final class PeerListModel {
             }
             .store(in: &cancellables)
 
+        // Counts of sampled geohashes (Places rows) change with no roster
+        // publish; the tracker signals them only with `objectWillChange`.
+        chatViewModel.participantTracker.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.geohashParticipantRevision &+= 1
+            }
+            .store(in: &cancellables)
+
         locationChannelsModel.selectedChannelPublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -494,6 +506,14 @@ final class PeerListModel {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.setNeedsRefresh(.geohash)
+            }
+            .store(in: &cancellables)
+
+        // The contact sheet mutes through ChatViewModel, not through this model.
+        NotificationCenter.default.publisher(for: InboxMutedChats.didChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.setNeedsRefresh(.inbox)
             }
             .store(in: &cancellables)
     }
@@ -869,7 +889,8 @@ final class PeerListModel {
                 lastActivity: lastMsg.timestamp,
                 hasUnread: chatViewModel.hasUnreadMessages(for: peerID, unreadPeerIDs: unreadPeerIDs),
                 isPinned: pinnedKeys.contains(key),
-                isMuted: mutedKeys.contains(key),
+                // The contact sheet stores the SHA-256 key for a 64-hex chat.
+                isMuted: mutedKeys.contains(key) || chatViewModel.isConversationMuted(for: peerID),
                 isGroup: false,
                 memberCount: 0,
                 isFavorite: meshRow?.isFavorite ?? false,

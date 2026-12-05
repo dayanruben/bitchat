@@ -36,7 +36,12 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
     private(set) var appendedGroupMessages: [(message: BitchatMessage, groupPeerID: PeerID)] = []
     private(set) var privateMutationLog: [String] = []
     private var readReceiptMessageIDs: Set<String> = []
+    var directConversationPeerIDByMessageID: [String: PeerID] = [:]
     var onRemovePrivateMessage: (() -> Void)?
+
+    func directConversationPeerID(containingMessageID messageID: String) -> PeerID? {
+        directConversationPeerIDByMessageID[messageID]
+    }
 
     func isPeerBlocked(_ peerID: PeerID) -> Bool { blockedPeers.contains(peerID) }
     func resolveNickname(for peerID: PeerID) -> String { nicknamesByPeerID[peerID] ?? "alice" }
@@ -76,6 +81,16 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
     }
     func markReadReceiptSent(_ messageID: String) -> Bool {
         readReceiptMessageIDs.insert(messageID).inserted
+    }
+    private(set) var withheldReadReceiptIDs: Set<String> = []
+    func hasWithheldReadReceipt(_ messageID: String) -> Bool {
+        withheldReadReceiptIDs.contains(messageID)
+    }
+    @discardableResult
+    func markReadReceiptWithheld(_ messageID: String) -> Bool {
+        guard readReceiptMessageIDs.insert(messageID).inserted else { return false }
+        withheldReadReceiptIDs.insert(messageID)
+        return true
     }
     @discardableResult
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
@@ -294,7 +309,73 @@ struct ChatLiveVoiceCoordinatorTests {
         )
         #expect(coordinator.absorbFinalizedVoiceNote(note2))
         #expect(context.sentReadReceipts.isEmpty)
-        #expect(!context.hasSentReadReceipt("stable-disabled-voice"))
+        // The read is recorded as withheld, so turning receipts on later never sends it.
+        #expect(context.hasWithheldReadReceipt("stable-disabled-voice"))
+    }
+
+    @Test func absorbKeepsWithheldBubbleReadWithheldAfterReceiptsTurnOn() throws {
+        let context = MockChatLiveVoiceContext()
+        context.selectedPrivateChatPeer = peer
+        let coordinator = ChatLiveVoiceCoordinator(context: context, sweepsOnInit: false)
+        coordinator.liveVoiceEnabled = { true }
+        let burstID = makeBurstID(0xC3)
+
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 7, count: 50)]))), to: coordinator, from: peer)
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64))), to: coordinator, from: peer)
+        let bubble = try #require(context.handledPrivateMessages.first)
+        // The user read the live bubble with receipts off, left the chat, and
+        // turned receipts on before the finalized file arrived.
+        #expect(context.markReadReceiptWithheld(bubble.id))
+        context.selectedPrivateChatPeer = nil
+        context.sendReadReceiptsEnabled = true
+
+        let note = BitchatMessage(
+            id: "stable-withheld-voice",
+            sender: "alice",
+            content: "[voice] voice_\(burstID.hexEncodedString()).m4a",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "me",
+            senderPeerID: peer
+        )
+        #expect(coordinator.absorbFinalizedVoiceNote(note))
+
+        // The adopted ID keeps the withheld state: no READ now, and none on a
+        // later read pass.
+        #expect(context.sentReadReceipts.isEmpty)
+        #expect(context.hasWithheldReadReceipt("stable-withheld-voice"))
+    }
+
+    @Test func absorbSendsReadForWithheldBubbleWhenUserViewsFinishedNote() throws {
+        let context = MockChatLiveVoiceContext()
+        context.selectedPrivateChatPeer = peer
+        let coordinator = ChatLiveVoiceCoordinator(context: context, sweepsOnInit: false)
+        coordinator.liveVoiceEnabled = { true }
+        let burstID = makeBurstID(0xC4)
+
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 7, count: 50)]))), to: coordinator, from: peer)
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64))), to: coordinator, from: peer)
+        let bubble = try #require(context.handledPrivateMessages.first)
+        #expect(context.markReadReceiptWithheld(bubble.id))
+        // Receipts are on again and the chat is open when the note arrives:
+        // the user reads the finished note now, so its READ goes out.
+        context.sendReadReceiptsEnabled = true
+
+        let note = BitchatMessage(
+            id: "stable-viewed-voice",
+            sender: "alice",
+            content: "[voice] voice_\(burstID.hexEncodedString()).m4a",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "me",
+            senderPeerID: peer
+        )
+        #expect(coordinator.absorbFinalizedVoiceNote(note))
+
+        #expect(context.sentReadReceipts.map(\.receipt.originalMessageID) == ["stable-viewed-voice"])
+        #expect(!context.hasWithheldReadReceipt("stable-viewed-voice"))
     }
 
     @Test func absorbIgnoresUnrelatedVoiceNotes() throws {
@@ -466,16 +547,132 @@ struct ChatLiveVoiceCoordinatorTests {
     }
 
     @Test func burstIDParsingFromFileNames() {
-        #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_00112233445566ff.m4a") == Data(hexString: "00112233445566ff"))
-        // Uniquified copies keep the leading hex run.
-        #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_00112233445566ff (1).m4a") == Data(hexString: "00112233445566ff"))
+        let expected = Data(hexString: "00112233445566ff")
+        #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_00112233445566ff.m4a") == expected)
+        // BLEIncomingFileStore prefixes persisted files with "<UUID>_".
+        #expect(
+            ChatLiveVoiceCoordinator.burstID(
+                fromVoiceFileName: "\(UUID().uuidString)_voice_00112233445566ff.m4a"
+            ) == expected
+        )
+        #expect(
+            ChatLiveVoiceCoordinator.burstID(
+                fromVoiceFileName: "\(UUID().uuidString.lowercased())_voice_00112233445566ff (1).m4a"
+            ) == expected
+        )
+        // Uniquified and suffixed .m4a copies keep the leading hex run.
+        #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_00112233445566ff (1).m4a") == expected)
+        #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_00112233445566ff_live.m4a") == expected)
         #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_20260708_120000.m4a") == nil)
         #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_live_00112233445566ff.aac") == nil)
-        // Per-peer, per-scope live capture names must stay unabsorbable too.
+        #expect(
+            ChatLiveVoiceCoordinator.burstID(
+                fromVoiceFileName: "\(UUID().uuidString)_voice_live_00112233445566ff.aac"
+            ) == nil
+        )
+        // Per-peer, per-scope live capture and promoted .aac fallback names must stay unabsorbable.
         #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_live_00112233445566ff_aaaabbbbcccc0001.aac") == nil)
         #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_live_00112233445566ff_aaaabbbbcccc0001_dm.aac") == nil)
         #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_live_00112233445566ff_aaaabbbbcccc0001_mesh.aac") == nil)
+        #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_00112233445566ff_aaaabbbbcccc0001_dm.aac") == nil)
+        #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "../voice_00112233445566ff.m4a") == nil)
         #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "other.m4a") == nil)
+    }
+
+    @Test func absorbsBLEIncomingFileStoreUUIDPrefixedFinalizedVoiceNote() throws {
+        let (store, incoming, cleanup) = try makeTempStore()
+        defer { cleanup() }
+
+        let context = MockChatLiveVoiceContext()
+        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, sweepsOnInit: false)
+        coordinator.liveVoiceEnabled = { true }
+
+        let burstID = makeBurstID(0xB9)
+        let originalFileName = "voice_\(burstID.hexEncodedString()).m4a"
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 0x07, count: 50)]))), to: coordinator, from: peer)
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64))), to: coordinator, from: peer)
+
+        let bubble = try #require(context.handledPrivateMessages.first)
+        let fallbackURL = incoming.appendingPathComponent(fallbackName(burstID: burstID, peerID: peer))
+        #expect(FileManager.default.fileExists(atPath: fallbackURL.path))
+
+        // Persist the finalized note through the real BLEIncomingFileStore,
+        // which produces "<UUID>_voice_<burstID>.m4a".
+        let savedURL = try #require(store.save(
+            data: Data("finalized-m4a".utf8),
+            preferredName: originalFileName,
+            subdirectory: "voicenotes/incoming",
+            fallbackExtension: "m4a",
+            defaultPrefix: "voice"
+        ))
+        #expect(savedURL.lastPathComponent != originalFileName)
+        #expect(savedURL.lastPathComponent.hasSuffix("_\(originalFileName)"))
+
+        let stableID = try #require(PrivateMediaMessageIdentity.stableID(
+            senderPeerID: peer,
+            recipientPeerID: context.myPeerID,
+            fileName: originalFileName
+        ))
+        let finalizedNote = BitchatMessage(
+            id: stableID,
+            sender: "alice",
+            content: "[voice] \(savedURL.lastPathComponent)",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "me",
+            senderPeerID: peer
+        )
+
+        #expect(coordinator.absorbFinalizedVoiceNote(finalizedNote))
+        let replacement = try #require(context.upsertedMessages.last)
+        #expect(replacement.message.id == stableID)
+        #expect(replacement.message.content == finalizedNote.content)
+        #expect(replacement.peerID == peer)
+        #expect(context.removedMessageIDs.contains(bubble.id))
+        #expect(!FileManager.default.fileExists(atPath: fallbackURL.path))
+    }
+
+    @Test func absorbsFinalizedVoiceNoteAcrossShortIDAndStableNoiseKeyAndMigratedThread() throws {
+        let (store, incoming, cleanup) = try makeTempStore()
+        defer { cleanup() }
+
+        let noiseKey = Data(repeating: 0x22, count: 32)
+        let stableNoisePeer = PeerID(hexData: noiseKey)
+        let shortPeer = PeerID(publicKey: noiseKey)
+        let context = MockChatLiveVoiceContext()
+        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, sweepsOnInit: false)
+        coordinator.liveVoiceEnabled = { true }
+
+        let burstID = makeBurstID(0xBA)
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 0x05, count: 48)]))), to: coordinator, from: shortPeer)
+        let bubble = try #require(context.handledPrivateMessages.first)
+        // Simulate DM migration from short BLE ID to stable 64-hex Noise key.
+        context.directConversationPeerIDByMessageID[bubble.id] = stableNoisePeer
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64))), to: coordinator, from: shortPeer)
+
+        // Republish on burst end targets the migrated conversation key.
+        #expect(context.upsertedMessages.last?.peerID == stableNoisePeer)
+
+        let finalizedNote = BitchatMessage(
+            id: "nostr-blossom-finalized-1",
+            sender: "alice",
+            content: "[voice] \(UUID().uuidString)_voice_\(burstID.hexEncodedString()).m4a",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "me",
+            senderPeerID: stableNoisePeer
+        )
+
+        #expect(coordinator.absorbFinalizedVoiceNote(finalizedNote))
+        let replacement = try #require(context.upsertedMessages.last)
+        #expect(replacement.message.id == finalizedNote.id)
+        #expect(replacement.message.content == finalizedNote.content)
+        #expect(replacement.peerID == stableNoisePeer)
+        #expect(context.removedMessageIDs.contains(bubble.id))
+        let fallbackURL = incoming.appendingPathComponent(fallbackName(burstID: burstID, peerID: shortPeer))
+        #expect(!FileManager.default.fileExists(atPath: fallbackURL.path))
     }
 
     @Test func collidingBurstIDFromAnotherPeerCannotHijackAssembly() throws {

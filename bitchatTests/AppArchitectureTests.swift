@@ -862,6 +862,56 @@ struct AppArchitectureTests {
         #expect(rowRenderInvalidations.value == 0)
     }
 
+    @Test("Formatted message rows invalidate when my nickname changes")
+    @MainActor
+    func formattedRowsInvalidateWhenMyNicknameChanges() async {
+        let viewModel = makeArchitectureViewModel()
+        let locationChannelsModel = LocationChannelsModel(manager: makeArchitectureLocationManager())
+        let privateConversationModel = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: locationChannelsModel
+        )
+        let uiModel = ConversationUIModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel,
+            conversations: viewModel.conversations
+        )
+        let message = makeArchitectureMessage(id: "mention-1", content: "hi @bob")
+
+        // The formatter highlights mentions of my own nickname.
+        let invalidations = ObservationCounter()
+        withObservationTracking {
+            _ = uiModel.formatMessage(message, colorScheme: .light)
+        } onChange: {
+            invalidations.increment()
+        }
+
+        viewModel.nickname = "bob"
+        await waitUntil { uiModel.currentNickname == "bob" }
+
+        #expect(uiModel.currentNickname == "bob")
+        #expect(invalidations.value == 1)
+    }
+
+    @Test("LocationChannelsModel.isBookmarked invalidates when the bookmark is toggled")
+    @MainActor
+    func isBookmarkedInvalidatesOnToggle() async {
+        let model = LocationChannelsModel(manager: makeArchitectureLocationManager())
+        let invalidations = ObservationCounter()
+        withObservationTracking {
+            _ = model.isBookmarked("u4pruy")
+        } onChange: {
+            invalidations.increment()
+        }
+
+        model.toggleBookmark("u4pruy")
+        await waitUntil { model.bookmarks.contains("u4pruy") }
+
+        #expect(model.isBookmarked("u4pruy"))
+        #expect(invalidations.value == 1)
+    }
+
     @Test("PrivateConversationModel skips redundant publishes when selection and header are unchanged")
     @MainActor
     func privateConversationModelSkipsUnchangedRefreshes() async {
@@ -1728,6 +1778,119 @@ struct AppArchitectureTests {
         runtime.handleScenePhaseChange(.active)
 
         #expect(foregroundEvents == [false, true])
+    }
+
+    @Test("AppRuntime active transition wakes dormant Tor even when didEnterBackground was never set")
+    @MainActor
+    func appRuntimeActiveWakesDormantTorWithoutBackgroundFlag() async {
+        let locationManager = makeArchitectureLocationManager()
+        var rebuildCount = 0
+        var ensureForegroundCount = 0
+        var resetCount = 0
+        var pendingContinuations: [CheckedContinuation<Bool, Never>] = []
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { true },
+            torIsAutoStartAllowed: { true },
+            performMediaMaintenance: {},
+            activationAllowed: { true },
+            userTorEnabled: { true },
+            disconnectNostrRelays: {},
+            resetAllNostrConnections: { resetCount += 1 },
+            rebuildTorURLSession: { rebuildCount += 1 },
+            torIsReady: { false },
+            torIsReadyOrStarting: { false },
+            setTorAppForeground: { _ in },
+            torGoDormantOnBackground: {},
+            torEnsureRunningOnForeground: { ensureForegroundCount += 1 },
+            torAwaitReady: { _ in
+                await withCheckedContinuation { continuation in
+                    pendingContinuations.append(continuation)
+                }
+            },
+            endLocationLiveRefresh: {}
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+
+        // Transition directly `.inactive -> .active` (e.g. cold wakeup or Control Center
+        // dismissal without a `.background` scene phase) while Tor is dormant/stopped.
+        runtime.handleScenePhaseChange(.inactive)
+        runtime.handleScenePhaseChange(.active)
+
+        await waitUntil { pendingContinuations.count == 1 }
+        #expect(rebuildCount == 1)
+        #expect(ensureForegroundCount == 1)
+
+        pendingContinuations.removeFirst().resume(returning: true)
+        await waitUntil { resetCount == 1 }
+        #expect(resetCount == 1)
+    }
+
+    @Test("AppRuntime active transition recovers failed DM relays when Tor is ready and no relays are connected")
+    @MainActor
+    func appRuntimeActiveRecoversDisconnectedRelaysWhenTorIsReady() {
+        let locationManager = makeArchitectureLocationManager()
+        var recoverCount = 0
+        var connectCount = 0
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { true },
+            torIsAutoStartAllowed: { true },
+            performMediaMaintenance: {},
+            activationAllowed: { true },
+            userTorEnabled: { true },
+            disconnectNostrRelays: {},
+            connectNostrRelays: { connectCount += 1 },
+            recoverFailedNostrRelays: { recoverCount += 1 },
+            isNostrDMRelayConnected: { false },
+            resetAllNostrConnections: {},
+            rebuildTorURLSession: {},
+            torIsReady: { true },
+            torIsReadyOrStarting: { true },
+            setTorAppForeground: { _ in },
+            torGoDormantOnBackground: {},
+            torEnsureRunningOnForeground: {},
+            torAwaitReady: { _ in true },
+            endLocationLiveRefresh: {}
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+
+        runtime.handleScenePhaseChange(.active)
+
+        #expect(recoverCount == 1)
+        #expect(connectCount == 1)
     }
     #endif
 

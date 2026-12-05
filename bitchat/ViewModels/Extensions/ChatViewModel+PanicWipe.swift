@@ -171,6 +171,7 @@ extension ChatViewModel {
         LocalWebOfTrustService.shared.resetForPanic()
         ImageDownsampler.resetForPanic()
         CashuTokenDecoder.resetForPanic()
+        CashuMintClient.shared.resetForPanic()
         CashuWalletStore.shared.wipe()
         NostrPeerInteropStore.shared.resetForPanic()
         CrewRadarStore.shared.wipe()
@@ -232,7 +233,7 @@ extension ChatViewModel {
         participantTracker.clear()
 
         // Clear read receipt tracking
-        sentReadReceipts.removeAll()
+        clearReadReceiptsForPanic()
         flushPersistedReadReceiptsSynchronously()
         deduplicationService.clearAll()
 
