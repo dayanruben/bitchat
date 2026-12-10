@@ -604,13 +604,15 @@ enum NotificationServiceProcessor {
                 }
 
                 let mappedPeerID = liveMetadata.peerIDs[senderHex].flatMap { $0.isEmpty ? nil : $0 }
+                let resolvedRumorID = decrypted.rumorID.flatMap { $0.isEmpty ? nil : $0 }
+                    ?? incomingEventID.flatMap { $0.isEmpty ? nil : $0 }
                 let handoffID = UUID().uuidString
                 let handoff = PendingAuthenticatedHandoff(
                     id: handoffID,
                     recipientPubkeyHex: decrypted.recipientPubkeyHex,
                     senderPubkeyHex: senderHex,
                     peerID: mappedPeerID,
-                    rumorID: decrypted.rumorID ?? incomingEventID,
+                    rumorID: resolvedRumorID,
                     rumorTimestamp: decrypted.createdAt,
                     decryptedContent: livePersistHistory ? decrypted.fullContent : nil,
                     storedAt: Int(now.timeIntervalSince1970),
@@ -883,7 +885,21 @@ enum NotificationServiceProcessor {
             return nil
         }
 
-        let rumorID = rumorDict["id"] as? String
+        let claimedRumorID: String? = {
+            guard let raw = rumorDict["id"] as? String,
+                  let data = hexData(raw),
+                  data.count == 32 else {
+                return nil
+            }
+            return raw.lowercased()
+        }()
+        let rumorID = computeNostrEventID(
+            pubkeyHex: senderHex,
+            createdAt: createdAt,
+            kind: 14,
+            tags: rumorTags,
+            content: rawContent
+        )?.idHex ?? claimedRumorID
 
         if age > maxRumorLookbackSeconds + maxRumorClockSkewSeconds {
             return DecryptedPushDM(
@@ -971,6 +987,24 @@ enum NotificationServiceProcessor {
         )
     }
 
+    private static func computeNostrEventID(
+        pubkeyHex: String,
+        createdAt: Int,
+        kind: Int,
+        tags: [[String]],
+        content: String
+    ) -> (idHex: String, digest: Data)? {
+        let serialized: [Any] = [0, pubkeyHex, createdAt, kind, tags, content]
+        guard let jsonData = try? JSONSerialization.data(
+            withJSONObject: serialized,
+            options: [.withoutEscapingSlashes]
+        ) else {
+            return nil
+        }
+        let digest = Data(CryptoKit.SHA256.hash(data: jsonData))
+        return (Self.lowercaseHex(digest), digest)
+    }
+
     private static func verifyNostrEventSignature(
         idHex: String,
         pubkeyHex: String,
@@ -981,21 +1015,19 @@ enum NotificationServiceProcessor {
         content: String,
         signatureData: Data
     ) -> Bool {
-        let serialized: [Any] = [0, pubkeyHex, createdAt, kind, tags, content]
-        guard let jsonData = try? JSONSerialization.data(
-            withJSONObject: serialized,
-            options: [.withoutEscapingSlashes]
-        ) else {
-            return false
-        }
-        let digest = Data(CryptoKit.SHA256.hash(data: jsonData))
-        let computedID = Self.lowercaseHex(digest)
-        guard computedID == idHex.lowercased() else {
+        guard let computed = computeNostrEventID(
+            pubkeyHex: pubkeyHex,
+            createdAt: createdAt,
+            kind: kind,
+            tags: tags,
+            content: content
+        ),
+              computed.idHex == idHex.lowercased() else {
             return false
         }
         return BitSecp256k1.verifySchnorr(
             signature: signatureData,
-            message: [UInt8](digest),
+            message: [UInt8](computed.digest),
             xonlyPublicKey: pubkeyData
         )
     }
@@ -1210,8 +1242,7 @@ enum NotificationServiceProcessor {
             if let text = decoded.content {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty
-                    || trimmed.hasPrefix("[FAVORITED]:")
-                    || trimmed.hasPrefix("[UNFAVORITED]:")
+                    || isFavoriteControlContent(trimmed)
                     || trimmed.hasPrefix("verify:") {
                     return (nil, nil, decoded.messageID, false, true)
                 }
@@ -1228,8 +1259,20 @@ enum NotificationServiceProcessor {
         }
     }
 
-    private static func decompressEmbeddedPayload(_ payload: Data.SubSequence, version: UInt8) -> Data? {
-        let lengthFieldBytes = version == 2 ? 4 : 2
+    private static func isFavoriteControlContent(_ trimmed: String) -> Bool {
+        trimmed == "[FAVORITED]"
+            || trimmed.hasPrefix("[FAVORITED]:")
+            || trimmed == "[UNFAVORITED]"
+            || trimmed.hasPrefix("[UNFAVORITED]:")
+    }
+
+    static func decompressEmbeddedPayload(_ payload: Data.SubSequence, version: UInt8) -> Data? {
+        let lengthFieldBytes: Int
+        switch version {
+        case 1: lengthFieldBytes = 2
+        case 2: lengthFieldBytes = 4
+        default: return nil
+        }
         guard payload.count > lengthFieldBytes else { return nil }
         let start = payload.startIndex
         let originalSize: Int
@@ -1243,25 +1286,29 @@ enum NotificationServiceProcessor {
         }
         let maxDecompressedBytes = maxPlaintextBytes + 512
         let compressedData = Data(payload[payload.index(start, offsetBy: lengthFieldBytes)...])
+        let (maxAllowed, ratioOverflow) = compressedData.count.multipliedReportingOverflow(by: 32)
         guard originalSize > 0,
               originalSize <= maxDecompressedBytes,
               !compressedData.isEmpty,
-              originalSize <= compressedData.count * 32 else {
+              ratioOverflow || originalSize <= maxAllowed else {
             return nil
         }
-        var output = Data(count: originalSize)
+        // Allocate one extra sentinel byte so streams expanding past `originalSize`
+        // return `originalSize + 1` instead of silently truncating.
+        var output = Data(count: originalSize + 1)
         let decodedSize = output.withUnsafeMutableBytes { dstRaw -> Int in
             guard let dstPtr = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
             return compressedData.withUnsafeBytes { srcRaw -> Int in
                 guard let srcPtr = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
                 return compression_decode_buffer(
-                    dstPtr, originalSize,
+                    dstPtr, originalSize + 1,
                     srcPtr, compressedData.count,
                     nil, COMPRESSION_ZLIB
                 )
             }
         }
         guard decodedSize == originalSize else { return nil }
+        output.count = originalSize
         return output
     }
 
