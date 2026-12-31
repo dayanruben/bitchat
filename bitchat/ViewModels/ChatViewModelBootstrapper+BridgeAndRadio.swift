@@ -108,6 +108,9 @@ extension ChatViewModelBootstrapper {
         }
         bridge.onEnabledChanged = { [weak viewModel] enabled in
             updateAdvertisement()
+            // The bridge clears only its own queues. Events that it already gave
+            // to the relay manager can still wait there for a relay.
+            if !enabled { relayManager.disconnectBridgeContexts() }
             // One switch collapses further: the bridge toggle also drives
             // the geohash-channel gateway — bridging with internet means
             // sharing it with the mesh around you, full stop.
@@ -230,6 +233,9 @@ extension ChatViewModelBootstrapper {
                 completion: completion
             )
         }
+        viewModel.messageRouter.cancelQueuedBridgeDeposit = { messageID, recipientKey in
+            BridgeCourierService.shared.cancelQueuedDrop(messageID: messageID, recipientNoiseKey: recipientKey)
+        }
         // The completion flows back only after a default relay accepts the
         // event, so a rejected or unacknowledged write never becomes sent.
         viewModel.messageRouter.startBridgeDepositSweep()
@@ -281,6 +287,20 @@ extension ChatViewModelBootstrapper {
         courier.refresh()
     }
 
+    static func isPeerAuthorizedForCrewRanging(
+        _ peerID: PeerID,
+        groupID: Data,
+        in viewModel: ChatViewModel
+    ) -> Bool {
+        guard let fp = viewModel.getFingerprint(for: peerID),
+              viewModel.groupStore.isLocallyParticipated(groupID: groupID),
+              let group = viewModel.groupStore.group(withID: groupID),
+              group.crewModeEnabled else {
+            return false
+        }
+        return group.members.contains { $0.fingerprint == fp }
+    }
+
     /// Wires the Tri-Band Radio Fabric (`UWBRangingService`, `WiFiBulkTransferService`,
     /// and `LoRaBridgeService`) onto the mesh transport's Noise control plane,
     /// capability announces, private media delivery, and LoRa packet injection.
@@ -295,13 +315,8 @@ extension ChatViewModelBootstrapper {
                 viewModel?.isPeerBlocked(peerID) ?? false
             },
             isPeerAuthorizedForCrewRanging: { [weak viewModel] peerID, groupID in
-                guard let viewModel,
-                      let fp = viewModel.getFingerprint(for: peerID),
-                      let group = viewModel.groupStore.group(withID: groupID),
-                      group.crewModeEnabled else {
-                    return false
-                }
-                return group.members.contains { $0.fingerprint == fp }
+                guard let viewModel else { return false }
+                return Self.isPeerAuthorizedForCrewRanging(peerID, groupID: groupID, in: viewModel)
             },
             isPeerAuthorizedForWiFiBulk: { [weak viewModel] peerID in
                 guard let viewModel else { return false }

@@ -178,6 +178,8 @@ final class NostrRelayManager {
         var relayURLs: Set<String>
         let usesDefaultRelays: Bool
         let isolationContext: TorURLSession.IsolationContext
+        let allowedAuthors: Set<String>?
+        let allowedKinds: Set<Int>?
     }
     @ObservationIgnored var subscriptionRequestState: [String: SubscriptionRequestState] = [:]
 
@@ -774,6 +776,14 @@ final class NostrRelayManager {
         updateConnectionStatus()
         if !preservingPendingEOSE {
             unblockPendingEOSECallbacks(reason: "disconnect")
+        }
+    }
+
+    /// Closes all mesh bridge pools and drops the events that wait in them.
+    /// Location channels use other pools, so their messages stay.
+    func disconnectBridgeContexts() {
+        for case .nostrGeo(let scope) in Set(relayStates.map(\.isolationContext)) where scope.hasPrefix("bridge-") {
+            disconnectIsolationContext(.nostrGeo(scope))
         }
     }
 
